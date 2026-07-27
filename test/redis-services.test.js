@@ -50,6 +50,16 @@ test('session events and lease lifecycle are atomic', async () => {
   );
 });
 
+test('tinypaw Redis Function library is installed', async () => {
+  const libraries = await redis.call(
+    'FUNCTION',
+    'LIST',
+    'LIBRARYNAME',
+    'tinypaw',
+  );
+  assert.equal(libraries.length, 1);
+});
+
 test('sandbox enforces counters without retaining rejected increments', async () => {
   const limits = { maxSteps: 1, maxToolCalls: 1, maxBytes: 10 };
   const usage = await sandboxService.consume(

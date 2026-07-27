@@ -34,7 +34,7 @@ The worker currently exposes two tools to the model:
 ## Requirements
 
 - Node.js 20 or newer.
-- Docker with Compose, or an existing Redis server.
+- Docker with Compose, or an existing Redis 8 server.
 - One of:
   - an OpenAI API key;
   - a local server implementing `/v1/models` and `/v1/responses`.
@@ -140,7 +140,7 @@ npm start -- run "Continue" --session <session-id>
 
 The production stack is defined in `compose.prod.yml` and contains:
 
-- `redis`: private Redis 7 with password authentication, AOF persistence, and
+- `redis`: private Redis 8 with password authentication, AOF persistence, and
   a named volume;
 - `worker`: the continuously running Node.js BullMQ worker;
 - `cli`: an on-demand tools-profile service for CLI commands.
@@ -268,6 +268,10 @@ harness:config:<namespace>
 ```
 
 BullMQ creates its own keys using the configured queue name.
+
+Atomic session, lease, and sandbox transitions use the `tinypaw` Redis
+Function library. The application installs or replaces the library on its
+first atomic operation and invokes its functions with `FCALL`.
 
 ## Validation
 
