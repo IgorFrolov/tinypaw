@@ -4,13 +4,11 @@ import 'dotenv/config';
 import { randomUUID } from 'node:crypto';
 import { createInterface } from 'node:readline/promises';
 import { stdin as input, stdout as output } from 'node:process';
-import redis, { closeRedis } from './redis/client.js';
-import { sessionService } from './services/session-service.js';
-import { skillService } from './services/skill-service.js';
 import {
-  getOpenAIConfig,
-  listModels,
-} from './openai-client.js';
+  GatewayClient,
+  createGatewayClient,
+  loadGatewaySettings,
+} from './gateway-client.js';
 
 const usage = `
 tinypaw
@@ -25,7 +23,7 @@ Usage:
   npm start -- skill put <name> [content]
   npm start -- doctor
 
-Run "npm run worker" in a second terminal before using chat or run.
+The tinypaw HTTPS gateway must be running before using commands.
 `.trim();
 
 const extractOption = (args, option) => {
@@ -38,17 +36,44 @@ const extractOption = (args, option) => {
   }
   return {
     value: args[index + 1],
-    rest: args.filter((_, itemIndex) => itemIndex !== index && itemIndex !== index + 1),
+    rest: args.filter(
+      (_, itemIndex) => itemIndex !== index && itemIndex !== index + 1,
+    ),
   };
 };
 
-const openQueue = async () => import('./queue/agent-queue.js');
+const withGateway = async (callback) => {
+  const gateway = await createGatewayClient();
+  try {
+    return await callback(gateway);
+  } finally {
+    gateway.close();
+  }
+};
 
-const submitTurn = async (queue, sessionId, prompt) => {
-  const turnId = randomUUID();
-  const job = await queue.enqueueTurn({ turnId, sessionId, input: prompt });
-  console.log(`Processing job ${job.id}...`);
-  return queue.waitForJob(job.id);
+const submitTurn = async (gateway, sessionId, prompt) => {
+  const accepted = await gateway.submitTurn(prompt, sessionId);
+  console.log(
+    `Processing job ${accepted.jobId} (turn ${accepted.turnId})...`,
+  );
+  let streamedText = '';
+  const result = await gateway.waitForResult(
+    accepted.eventsUrl,
+    accepted.jobId,
+    (delta) => {
+      streamedText += delta;
+      output.write(delta);
+    },
+  );
+  if (streamedText) {
+    if (!streamedText.endsWith(String(result))) {
+      output.write(`\n${result}`);
+    }
+    output.write('\n');
+  } else {
+    console.log(result);
+  }
+  return { sessionId: accepted.sessionId };
 };
 
 const runCommand = async (args) => {
@@ -58,175 +83,140 @@ const runCommand = async (args) => {
     throw new Error('PROMPT_REQUIRED');
   }
 
-  const queue = await openQueue();
-  const sessionId = providedSessionId || `sess_${randomUUID()}`;
-  try {
-    const result = await submitTurn(queue, sessionId, prompt);
-    console.log(result);
-    console.log(`Session: ${sessionId}`);
-  } finally {
-    await queue.closeAgentQueue();
-  }
+  await withGateway(async (gateway) => {
+    const turn = await submitTurn(gateway, providedSessionId, prompt);
+    console.log(`Session: ${turn.sessionId}`);
+  });
 };
 
 const chatCommand = async (args) => {
   const { value: providedSessionId } = extractOption(args, '--session');
   const sessionId = providedSessionId || `sess_${randomUUID()}`;
-  const queue = await openQueue();
   const readline = createInterface({ input, output });
 
   console.log(`Session: ${sessionId}`);
   console.log('Submit an empty line or press Ctrl-D to exit.');
 
   try {
-    while (true) {
-      let prompt;
-      try {
-        prompt = await readline.question('> ');
-      } catch (error) {
-        if (error.code === 'ERR_USE_AFTER_CLOSE') {
+    await withGateway(async (gateway) => {
+      while (true) {
+        let prompt;
+        try {
+          prompt = await readline.question('> ');
+        } catch (error) {
+          if (error.code === 'ERR_USE_AFTER_CLOSE') {
+            break;
+          }
+          throw error;
+        }
+
+        if (!prompt.trim()) {
           break;
         }
-        throw error;
-      }
 
-      if (!prompt.trim()) {
-        break;
+        try {
+          await submitTurn(gateway, sessionId, prompt);
+        } catch (error) {
+          console.error(`Error: ${error.message}`);
+        }
       }
-
-      try {
-        const result = await submitTurn(queue, sessionId, prompt);
-        console.log(result);
-      } catch (error) {
-        console.error(`Error: ${error.message}`);
-      }
-    }
+    });
   } finally {
     readline.close();
-    await queue.closeAgentQueue();
   }
 };
 
 const sessionCommand = async (args) => {
-  if (args[0] === 'list') {
-    const sessions = await sessionService.list();
-    if (sessions.length === 0) {
-      console.log('No sessions.');
+  await withGateway(async (gateway) => {
+    if (args[0] === 'list') {
+      const sessions = await gateway.listSessions();
+      if (sessions.length === 0) {
+        console.log('No sessions.');
+        return;
+      }
+      console.table(
+        sessions.map(({ id, status, version, updatedAt }) => ({
+          id,
+          status,
+          version,
+          updatedAt: new Date(Number(updatedAt)).toISOString(),
+        })),
+      );
       return;
     }
-    console.table(
-      sessions.map(({ id, status, version, updatedAt }) => ({
-        id,
-        status,
-        version,
-        updatedAt: new Date(Number(updatedAt)).toISOString(),
-      })),
-    );
-    return;
-  }
 
-  if (args[0] === 'show' && args[1]) {
-    const session = await sessionService.get(args[1]);
-    if (!session) {
-      throw new Error('SESSION_NOT_FOUND');
+    if (args[0] === 'show' && args[1]) {
+      console.log(
+        JSON.stringify(await gateway.getSession(args[1]), null, 2),
+      );
+      return;
     }
-    console.log(JSON.stringify(session, null, 2));
-    return;
-  }
 
-  throw new Error('USAGE: session list | session show <id>');
+    throw new Error('USAGE: session list | session show <id>');
+  });
 };
 
 const skillCommand = async (args) => {
-  if (args[0] === 'list') {
-    const skills = await skillService.listSkills();
-    console.log(skills.length ? skills.join('\n') : 'No skills.');
-    return;
-  }
-
-  if (args[0] === 'get' && args[1]) {
-    const skill = await skillService.getSkill(args[1]);
-    if (!skill) {
-      throw new Error('SKILL_NOT_FOUND');
+  await withGateway(async (gateway) => {
+    if (args[0] === 'list') {
+      const skills = await gateway.listSkills();
+      console.log(skills.length ? skills.join('\n') : 'No skills.');
+      return;
     }
-    console.log(skill.content);
-    return;
-  }
 
-  if (args[0] === 'put' && args[1]) {
-    let content = args.slice(2).join(' ').trim();
-    if (!content) {
-      const readline = createInterface({ input, output });
-      try {
-        content = await readline.question(`Content for "${args[1]}": `);
-      } finally {
-        readline.close();
+    if (args[0] === 'get' && args[1]) {
+      console.log((await gateway.getSkill(args[1])).content);
+      return;
+    }
+
+    if (args[0] === 'put' && args[1]) {
+      let content = args.slice(2).join(' ').trim();
+      if (!content) {
+        const readline = createInterface({ input, output });
+        try {
+          content = await readline.question(`Content for "${args[1]}": `);
+        } finally {
+          readline.close();
+        }
       }
+      if (!content) {
+        throw new Error('SKILL_CONTENT_REQUIRED');
+      }
+      await gateway.putSkill(args[1], content);
+      console.log(`Stored skill: ${args[1]}`);
+      return;
     }
-    if (!content) {
-      throw new Error('SKILL_CONTENT_REQUIRED');
-    }
-    await skillService.putSkill(args[1], content);
-    console.log(`Stored skill: ${args[1]}`);
-    return;
-  }
 
-  throw new Error('USAGE: skill list | skill get <name> | skill put <name> [content]');
+    throw new Error(
+      'USAGE: skill list | skill get <name> | skill put <name> [content]',
+    );
+  });
 };
 
 const doctorCommand = async () => {
-  const checks = [];
-  const openAIConfig = getOpenAIConfig();
+  const settings = await loadGatewaySettings();
+  const gateway = new GatewayClient(settings);
+  const checks = [
+    {
+      check: 'Gateway endpoint',
+      status: settings.baseURL.toString(),
+    },
+    {
+      check: 'Gateway API token',
+      status: settings.apiToken ? 'OK' : 'MISSING',
+    },
+  ];
 
   try {
-    const pong = await redis.ping();
-    checks.push({ check: 'Redis', status: pong === 'PONG' ? 'OK' : pong });
+    await gateway.health();
+    checks.push({ check: 'Gateway health', status: 'OK' });
   } catch (error) {
-    checks.push({ check: 'Redis', status: `FAIL: ${error.message}` });
-  }
-
-  if (openAIConfig.isLocal) {
     checks.push({
-      check: 'OpenAI endpoint',
-      status: openAIConfig.baseURL,
+      check: 'Gateway health',
+      status: `FAIL: ${error.message}`,
     });
-    try {
-      const models = await listModels();
-      checks.push({
-        check: 'Local API',
-        status: `OK (${models.length} model${models.length === 1 ? '' : 's'})`,
-      });
-      const model = process.env.OPENAI_MODEL || models[0];
-      if (!model) {
-        throw new Error('LOCAL_OPENAI_MODEL_NOT_FOUND');
-      }
-      checks.push({
-        check: 'OpenAI model',
-        status: model,
-      });
-    } catch (error) {
-      checks.push({
-        check: 'Local API',
-        status: `FAIL: ${error.message}`,
-      });
-    }
-    checks.push({
-      check: 'OpenAI API key',
-      status: process.env.OPENAI_API_KEY ? 'OK' : 'OPTIONAL (local)',
-    });
-  } else {
-    checks.push({
-      check: 'OpenAI endpoint',
-      status: openAIConfig.baseURL || 'https://api.openai.com/v1',
-    });
-    checks.push({
-      check: 'OpenAI API key',
-      status: process.env.OPENAI_API_KEY ? 'OK' : 'MISSING',
-    });
-    checks.push({
-      check: 'OpenAI model',
-      status: process.env.OPENAI_MODEL || 'gpt-5.6-luna (default)',
-    });
+  } finally {
+    gateway.close();
   }
 
   console.table(checks);
@@ -269,9 +259,7 @@ const main = async () => {
   }
 };
 
-main()
-  .catch((error) => {
-    console.error(`Error: ${error.message}`);
-    process.exitCode = 1;
-  })
-  .finally(closeRedis);
+main().catch((error) => {
+  console.error(`Error: ${error.message}`);
+  process.exitCode = 1;
+});

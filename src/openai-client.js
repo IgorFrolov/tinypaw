@@ -3,6 +3,71 @@ import OpenAI from 'openai';
 
 let client;
 
+const responseOutputText = (response) => {
+  if (typeof response?.output_text === 'string') {
+    return response.output_text;
+  }
+
+  return (response?.output || [])
+    .filter((item) => item.type === 'message')
+    .flatMap((item) => item.content || [])
+    .filter((part) => part.type === 'output_text')
+    .map((part) => part.text || '')
+    .join('');
+};
+
+const responseError = (event) =>
+  event.response?.error?.message
+  || event.message
+  || event.error?.message
+  || event.error?.code
+  || 'OPENAI_STREAM_FAILED';
+
+class ResponseEventHandlerError extends Error {
+  constructor(cause) {
+    super(cause.message, { cause });
+    this.name = 'ResponseEventHandlerError';
+  }
+}
+
+export const consumeResponseStream = async (
+  stream,
+  onEvent = async () => {},
+) => {
+  let completedResponse;
+  let streamedText = '';
+
+  for await (const event of stream) {
+    try {
+      await onEvent(event);
+    } catch (error) {
+      throw new ResponseEventHandlerError(error);
+    }
+
+    if (event.type === 'response.output_text.delta') {
+      streamedText += event.delta || '';
+    } else if (event.type === 'response.completed') {
+      completedResponse = event.response;
+    } else if (event.type === 'response.failed' || event.type === 'error') {
+      throw new Error(responseError(event));
+    } else if (event.type === 'response.incomplete') {
+      throw new Error(
+        event.response?.incomplete_details?.reason
+        || 'OPENAI_INCOMPLETE_RESPONSE',
+      );
+    }
+  }
+
+  if (!completedResponse) {
+    throw new Error('OPENAI_STREAM_ENDED');
+  }
+
+  return {
+    ...completedResponse,
+    output_text: responseOutputText(completedResponse) || streamedText,
+  };
+};
+
 export const normalizeOpenAIBaseURL = (value) => {
   if (!value) {
     return undefined;
@@ -102,19 +167,31 @@ export const createResponse = async ({
   tools,
   instructions,
   previousResponseId,
+  onEvent,
 }) => {
+  let stream;
   try {
-    return await getClient().responses.create({
+    stream = await getClient().responses.create({
       model,
       instructions,
       input,
       tools,
       previous_response_id: previousResponseId,
       store: true,
+      stream: true,
     });
   } catch (error) {
     if (error.message === 'OPENAI_API_KEY_MISSING') {
       throw error;
+    }
+    throw new Error(`OPENAI_REQUEST_FAILED: ${error.message}`, { cause: error });
+  }
+
+  try {
+    return await consumeResponseStream(stream, onEvent);
+  } catch (error) {
+    if (error instanceof ResponseEventHandlerError) {
+      throw error.cause;
     }
     throw new Error(`OPENAI_REQUEST_FAILED: ${error.message}`, { cause: error });
   }

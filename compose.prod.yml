@@ -92,11 +92,84 @@ services:
       - src/queue/agent-worker.js
     command: []
 
+  gateway:
+    <<: *node-service
+    restart: unless-stopped
+    stop_grace_period: 30s
+    entrypoint:
+      - node
+      - src/gateway.js
+    command: []
+    environment:
+      <<: *node-environment
+      GATEWAY_API_TOKEN_FILE: /run/secrets/gateway_api_token
+      GATEWAY_HOST: 0.0.0.0
+      GATEWAY_PORT: "8443"
+      GATEWAY_TLS_CERT_FILE: /run/secrets/gateway_tls_cert
+      GATEWAY_TLS_KEY_FILE: /run/secrets/gateway_tls_key
+      GATEWAY_MAX_BODY_BYTES: "${GATEWAY_MAX_BODY_BYTES:-65536}"
+      GATEWAY_POLL_INTERVAL_MS: "${GATEWAY_POLL_INTERVAL_MS:-250}"
+      GATEWAY_HEARTBEAT_MS: "${GATEWAY_HEARTBEAT_MS:-15000}"
+    ports:
+      - "${GATEWAY_BIND_ADDRESS:-0.0.0.0}:${GATEWAY_HTTPS_PORT:-8443}:8443"
+    networks:
+      - backend
+      - ingress
+    secrets:
+      - gateway_api_token
+      - gateway_tls_cert
+      - gateway_tls_key
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - --input-type=module
+        - -e
+        - >-
+          import https from 'node:https';
+          const request = https.get(
+            {
+              hostname: '127.0.0.1',
+              port: 8443,
+              path: '/health',
+              rejectUnauthorized: false,
+            },
+            (response) => {
+              response.resume();
+              process.exit(response.statusCode === 200 ? 0 : 1);
+            },
+          );
+          request.on('error', () => process.exit(1));
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+
   cli:
     <<: *node-service
     profiles:
       - tools
     restart: "no"
+    environment:
+      NODE_ENV: production
+      GATEWAY_URL: "${GATEWAY_INTERNAL_URL:-https://gateway:8443}"
+      GATEWAY_API_TOKEN_FILE: /run/secrets/gateway_api_token
+      GATEWAY_CA_CERT_FILE: /run/secrets/gateway_tls_cert
+      GATEWAY_CONNECT_TIMEOUT_MS: "${GATEWAY_CONNECT_TIMEOUT_MS:-3000}"
+      JOB_TIMEOUT_MS: "${JOB_TIMEOUT_MS:-120000}"
+    networks:
+      - ingress
+    depends_on:
+      gateway:
+        condition: service_healthy
+    secrets:
+      - gateway_api_token
+      - gateway_tls_cert
     stdin_open: true
     tty: true
     entrypoint:
@@ -109,7 +182,16 @@ volumes:
   redis-data:
     name: ${REDIS_VOLUME_NAME:-tinypaw-redis-data}
 
+secrets:
+  gateway_api_token:
+    file: "${GATEWAY_API_TOKEN_FILE:?GATEWAY_API_TOKEN_FILE must be set}"
+  gateway_tls_cert:
+    file: "${GATEWAY_TLS_CERT_FILE:?GATEWAY_TLS_CERT_FILE must be set}"
+  gateway_tls_key:
+    file: "${GATEWAY_TLS_KEY_FILE:?GATEWAY_TLS_KEY_FILE must be set}"
+
 networks:
   backend:
     internal: true
+  ingress:
   egress:

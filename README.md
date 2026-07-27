@@ -1,29 +1,30 @@
 # tinypaw
 
-tinypaw is a queue-backed CLI agent built with Node.js, Redis, BullMQ, and the
-OpenAI Responses API. It can use either the hosted OpenAI API or a local
-OpenAI-compatible server such as LM Studio.
+tinypaw is a queue-backed agent harness with Node.js and Rust CLI clients,
+an HTTPS/SSE gateway, Redis, BullMQ, and the OpenAI Responses API. It can use
+either the hosted OpenAI API or a local OpenAI-compatible server such as
+LM Studio.
 
 ## Current capabilities
 
-- One-shot and interactive CLI sessions.
+- One-shot and interactive Node and Rust CLI sessions.
 - Asynchronous turn processing through BullMQ.
 - Session events, leases, skills, configuration, and usage limits in Redis.
 - Multi-step Responses API loop with custom function tools.
+- Incremental model output from typed Responses API streaming events.
 - Hosted OpenAI and local loopback endpoints.
 - Automatic local model discovery through `GET /v1/models`.
-- Static checks and Redis integration tests.
+- Authenticated HTTPS turn submission with SSE lifecycle/result streaming.
+- Node/Rust static checks, unit tests, and Redis integration tests.
 
 ## Architecture
 
 ```text
-CLI (run/chat)
-      |
-      v
-BullMQ queue --> agent worker --> Responses API
-                     |                 |
-                     v                 v
-                  Redis <-------- tool results
+Node/Rust/API client <── HTTPS/SSE ──> gateway
+                                         ├── session/skill APIs ──> Redis 8
+                                         └── enqueue ──> BullMQ ──> worker
+                                                                       ├──> Redis 8
+                                                                       └──> Responses API
 ```
 
 The worker currently exposes two tools to the model:
@@ -31,13 +32,20 @@ The worker currently exposes two tools to the model:
 - `load_skill` loads a named skill from Redis.
 - `load_config` loads a JSON configuration namespace from Redis.
 
+Both CLI implementations are gateway-only clients. They do not receive Redis
+credentials, use BullMQ, or connect to the model provider. The gateway owns
+queue submission and session/skill APIs; only the worker calls the model.
+
 ## Requirements
 
 - Node.js 20 or newer.
 - Docker with Compose, or an existing Redis 8 server.
+- Rust 1.88 or newer when building the optional Rust CLI.
+- A TLS certificate and private key for the gateway; OpenSSL is optional for
+  generating the documented development certificate.
 - One of:
   - an OpenAI API key;
-  - a local server implementing `/v1/models` and `/v1/responses`.
+  - a local server implementing `/v1/models` and streaming `/v1/responses`.
 
 ## Installation
 
@@ -47,14 +55,19 @@ cp .env.example .env
 docker compose up -d redis
 ```
 
-Choose either the local or hosted provider configuration below, then run:
+Choose either the local or hosted provider configuration below, configure the
+`GATEWAY_*` client/server values as described under
+[HTTPS + SSE gateway](#https--sse-gateway), then start the worker and gateway.
+After both are ready, run:
 
 ```sh
 npm start -- doctor
 ```
 
-`doctor` exits with a non-zero status if Redis, credentials, or the selected
-local endpoint are unavailable.
+`doctor` exits with a non-zero status if the gateway is unavailable or the
+CLI Bearer token is missing. Gateway health covers its BullMQ/Redis queue
+connection. Provider connectivity is exercised by the worker when it processes
+a turn, not by `doctor`.
 
 ## Local OpenAI-compatible API
 
@@ -81,8 +94,11 @@ Behavior in local mode:
 OPENAI_MODEL=google/gemma-4-12b
 ```
 
-The local server must support the Responses API and custom function tools. LM
-Studio documents these endpoints in its
+The local server must support `stream: true` Responses requests, typed
+`response.created`, `response.output_text.delta`, and `response.completed`
+events, and custom function tools. These event shapes follow the
+[OpenAI streaming Responses guide](https://developers.openai.com/api/docs/guides/streaming-responses?api-mode=responses).
+LM Studio documents its endpoints in the
 [OpenAI compatibility guide](https://lmstudio.ai/docs/developer/openai-compat).
 
 Provider settings are read from environment variables and `.env`.
@@ -109,7 +125,7 @@ For a non-loopback custom endpoint, an API key is still required.
 
 ## Running the harness
 
-The worker and CLI run as separate processes.
+The worker, gateway, and CLI run as separate processes.
 
 Terminal 1:
 
@@ -117,7 +133,13 @@ Terminal 1:
 npm run worker
 ```
 
-Terminal 2, one prompt:
+Terminal 2:
+
+```sh
+npm run gateway
+```
+
+Terminal 3, one prompt:
 
 ```sh
 npm start -- run "Explain the current project"
@@ -136,6 +158,85 @@ npm start -- chat --session <session-id>
 npm start -- run "Continue" --session <session-id>
 ```
 
+Reusing a session preserves its event stream and mutual-exclusion lease, but
+does not replay earlier messages into later model calls. It is not currently
+full conversational memory.
+
+## Rust CLI alternative
+
+An alternative CLI is available in [`rust-cli`](rust-cli). It supports the
+same `run`, `chat`, `session`, `skill`, and `doctor` commands:
+
+```sh
+npm run rust:build
+rust-cli/target/debug/tinypaw-rs doctor
+rust-cli/target/debug/tinypaw-rs run "Explain the current project"
+```
+
+Like the Node CLI, the Rust CLI is a standalone HTTPS client: `run` and `chat`
+submit turns to the gateway and print model text deltas as they arrive over
+SSE, while `session` and `skill` use authenticated gateway endpoints. Neither
+CLI needs direct Redis or BullMQ access. See
+[rust-cli/README.md](rust-cli/README.md) for Rust build and TLS details.
+
+## HTTPS + SSE gateway
+
+The production gateway accepts turns over HTTPS and streams BullMQ lifecycle
+events and the terminal result as
+[`text/event-stream`](https://html.spec.whatwg.org/dev/server-sent-events.html).
+
+Submit a turn with the API token:
+
+```sh
+curl --fail \
+  --cacert secrets/gateway-tls-cert.pem \
+  -H "Authorization: Bearer <gateway-api-token>" \
+  -H "Content-Type: application/json" \
+  -d '{"input":"Explain the current project","sessionId":"api-demo"}' \
+  https://localhost:8443/v1/turns
+```
+
+The `202` response contains `jobId`, `turnId`, `sessionId`, and a relative
+`eventsUrl`. Connect to that URL with `curl -N`, `fetch()`, or browser
+`EventSource`:
+
+```sh
+curl --fail --no-buffer \
+  --cacert secrets/gateway-tls-cert.pem \
+  "https://localhost:8443/v1/turns/<job-id>/events?token=<scoped-token>"
+```
+
+The stream emits BullMQ `state` events and forwards normalized model events:
+
+```text
+response.created
+response.output_text.delta
+response.completed
+```
+
+`response.completed` marks one model step, including steps that request a
+function call. The separate `completed` or `failed` event terminates the whole
+queued turn. Both CLIs print each `delta` immediately and avoid printing the
+same final result twice.
+
+The job-scoped token in `eventsUrl` allows native `EventSource` to authenticate
+without exposing the main API token. Treat the URL as sensitive and close the
+client after the turn-level terminal event.
+
+Bearer-authenticated endpoints also provide remote CLI data operations:
+
+```text
+GET /v1/sessions
+GET /v1/sessions/<session-id>
+GET /v1/skills
+GET /v1/skills/<skill-name>
+PUT /v1/skills/<skill-name>  {"content":"..."}
+```
+
+For host-side development, configure the `GATEWAY_*` values in `.env` and run
+`npm run gateway`. The production Compose service supplies those values and
+files through its container configuration.
+
 ## Production Docker Compose
 
 The production stack is defined in `compose.prod.yml` and contains:
@@ -143,6 +244,7 @@ The production stack is defined in `compose.prod.yml` and contains:
 - `redis`: private Redis 8 with password authentication, AOF persistence, and
   a named volume;
 - `worker`: the continuously running Node.js BullMQ worker;
+- `gateway`: the HTTPS ingress and SSE job stream;
 - `cli`: an on-demand tools-profile service for CLI commands.
 
 Create the production environment file and replace every placeholder:
@@ -150,6 +252,45 @@ Create the production environment file and replace every placeholder:
 ```sh
 cp .env.production.example .env.production
 ```
+
+Create the gateway secret files referenced by `.env.production`:
+
+```sh
+mkdir -p secrets
+openssl rand -hex 32 > secrets/gateway-api-token.txt
+```
+
+Place a trusted certificate chain and its matching private key at:
+
+```text
+secrets/gateway-tls-cert.pem
+secrets/gateway-tls-key.pem
+```
+
+For loopback development only, a short-lived self-signed certificate can be
+created with:
+
+```sh
+openssl req -x509 -newkey rsa:2048 -sha256 -nodes \
+  -keyout secrets/gateway-tls-key.pem \
+  -out secrets/gateway-tls-cert.pem \
+  -days 1 -subj "/CN=localhost" \
+  -addext "subjectAltName=DNS:localhost,DNS:gateway,IP:127.0.0.1" \
+  -addext "extendedKeyUsage=serverAuth"
+```
+
+For host-side development with that certificate, set:
+
+```dotenv
+GATEWAY_URL=https://localhost:8443
+GATEWAY_API_TOKEN_FILE=./secrets/gateway-api-token.txt
+GATEWAY_CA_CERT_FILE=./secrets/gateway-tls-cert.pem
+GATEWAY_TLS_CERT_FILE=./secrets/gateway-tls-cert.pem
+GATEWAY_TLS_KEY_FILE=./secrets/gateway-tls-key.pem
+```
+
+The entire `secrets/` directory is gitignored. Ensure the files are readable
+by Docker, then replace the remaining environment placeholders.
 
 For hosted OpenAI, set `OPENAI_API_KEY`. For LM Studio running on the Docker
 host, use:
@@ -160,7 +301,7 @@ OPENAI_BASE_URL=http://host.docker.internal:1234
 OPENAI_MODEL=google/gemma-4-12b
 ```
 
-Build and start Redis and the worker:
+Build and start the full production stack:
 
 ```sh
 docker compose \
@@ -174,6 +315,7 @@ Inspect status and logs:
 ```sh
 docker compose --env-file .env.production -f compose.prod.yml ps
 docker compose --env-file .env.production -f compose.prod.yml logs -f worker
+docker compose --env-file .env.production -f compose.prod.yml logs -f gateway
 ```
 
 Run CLI commands inside the production network:
@@ -203,12 +345,16 @@ Production hardening currently included:
 
 - Redis is not published to a host port.
 - Redis starts with `appendonly yes` and `appendfsync everysec`.
-- Worker and CLI wait for the Redis healthcheck.
+- Worker and gateway wait for the Redis healthcheck; the tools-profile CLI
+  waits for the gateway healthcheck.
 - Node runs as the non-root `node` user in a read-only container filesystem.
 - Linux capabilities are dropped and `no-new-privileges` is enabled.
 - Worker receives a two-minute graceful shutdown window for in-flight jobs.
-- Redis and Node share a private backend network; Node also has an egress
-  network for model API access.
+- Gateway terminates TLS 1.2 or newer and reads its API token, certificate,
+  and private key through read-only Docker secrets.
+- Only gateway publishes a host port. It uses separate `ingress` and private
+  `backend` networks; CLI joins only `ingress`, while only worker joins the
+  provider `egress` network.
 - Container logs rotate at 10 MB with three retained files.
 
 ## CLI reference
@@ -222,7 +368,7 @@ Production hardening currently included:
 | `npm start -- skill list` | List stored skills. |
 | `npm start -- skill get <name>` | Print a skill. |
 | `npm start -- skill put <name> "<content>"` | Create or replace a skill. |
-| `npm start -- doctor` | Check Redis and the selected model provider. |
+| `npm start -- doctor` | Check gateway TLS/readiness and CLI token configuration. |
 
 If skill content is omitted, `skill put` prompts for it interactively:
 
@@ -242,14 +388,33 @@ npm start -- skill put reviewer
 | `REDIS_PORT` | `6379` | Redis port. |
 | `REDIS_PASSWORD` | none | Optional Redis password. |
 | `REDIS_CONNECT_TIMEOUT_MS` | `3000` | Redis connection timeout. |
-| `QUEUE_NAME` | `agent` | BullMQ queue name. |
+| `QUEUE_NAME` | `agent` | BullMQ queue name; it must match between gateway and worker. |
 | `MAX_RETRIES` | `1` | Maximum BullMQ job attempts. |
 | `WORKER_CONCURRENCY` | `1` | Jobs processed concurrently by one worker. |
-| `JOB_TIMEOUT_MS` | `120000` | Maximum time the CLI waits for a job result. |
+| `JOB_TIMEOUT_MS` | `120000` | Maximum time a CLI waits for the terminal SSE result. |
 | `MAX_AGENT_STEPS` | `6` | Responses API iterations allowed per turn. |
 | `MAX_TOOL_CALLS` | `8` | Function calls allowed per turn. |
 | `MAX_AGENT_BYTES` | `32768` | Input and tool-result byte budget per turn. |
 | `SESSION_TTL_SECONDS` | `604800` | Redis lifetime for session and sandbox data. |
+| `GATEWAY_URL` | `https://localhost:8443` | Gateway base URL used by both CLIs; HTTPS is required. |
+| `GATEWAY_API_TOKEN` | none | Bearer token used by direct gateway/CLI processes; the production containers use `GATEWAY_API_TOKEN_FILE`. |
+| `GATEWAY_API_TOKEN_FILE` | none | File containing the Bearer token; read by the gateway and both CLIs. |
+| `GATEWAY_CA_CERT_FILE` | none | Additional PEM CA certificate used by both CLIs. |
+| `GATEWAY_CONNECT_TIMEOUT_MS` | `3000` | CLI gateway connection timeout. |
+| `GATEWAY_HOST` | `0.0.0.0` | Gateway listen address inside its process/container. |
+| `GATEWAY_PORT` | `8443` | Gateway HTTPS listen port. |
+| `GATEWAY_TLS_CERT_FILE` | none | PEM certificate chain path; required by gateway. |
+| `GATEWAY_TLS_KEY_FILE` | none | PEM private-key path; required by gateway. |
+| `GATEWAY_MAX_BODY_BYTES` | `65536` | Maximum JSON request body size. |
+| `GATEWAY_POLL_INTERVAL_MS` | `250` | BullMQ state polling interval per SSE stream. |
+| `GATEWAY_HEARTBEAT_MS` | `15000` | SSE comment heartbeat interval. |
+
+Production Compose additionally uses `GATEWAY_BIND_ADDRESS` (default
+`0.0.0.0`), `GATEWAY_HTTPS_PORT` (default `8443`) for host-side publishing,
+and `GATEWAY_INTERNAL_URL` (default `https://gateway:8443`) for its on-demand
+CLI container. The internal hostname must be present in the TLS certificate.
+It also accepts `APP_IMAGE` (default `tinypaw:latest`) and
+`REDIS_VOLUME_NAME` (default `tinypaw-redis-data`).
 
 The Redis configuration stored under `harness:config:default`, when present,
 can override the agent's model, instructions, and limit values.
@@ -279,15 +444,17 @@ Run static syntax checks:
 
 ```sh
 npm run check
+npm run rust:check
 ```
 
 Run the complete test suite with Redis available:
 
 ```sh
 npm test
+npm run rust:test
 ```
 
-The integration tests use unique key names and remove their Redis data after
+The Redis integration tests use unique key names and remove their data after
 completion.
 
 ## Troubleshooting
@@ -312,8 +479,15 @@ Load or download a generation model in the local server. Alternatively, set
 
 ### Job timeout
 
-Make sure `npm run worker` is running and connected to the same Redis instance
-and `QUEUE_NAME` as the CLI. Increase `JOB_TIMEOUT_MS` for slow local models.
+Make sure the gateway and worker are running and that both use the same Redis
+instance and `QUEUE_NAME`. A client timeout or SSE disconnect does not cancel
+the queued job. Increase `JOB_TIMEOUT_MS` for slow local models.
+
+### Gateway TLS or authorization failure
+
+Check that `GATEWAY_URL` uses `https://`, the URL hostname is present in the
+certificate SANs, `GATEWAY_CA_CERT_FILE` trusts the issuing CA/certificate,
+and the CLI token matches the gateway token. There is no insecure TLS bypass.
 
 ### `AGENT_LIMIT_EXCEEDED`
 

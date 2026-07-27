@@ -150,3 +150,5 @@ vite.config.ts.timestamp-*
 node_modules/
 npm-debug.log*
 package-lock.json
+rust-cli/target/
+secrets/
