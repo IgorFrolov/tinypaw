@@ -4,6 +4,7 @@ import { connection, queueName } from './connection.js';
 import { runAgentLoop } from '../agent/loop.js';
 import { sessionService } from '../services/session-service.js';
 import { closeRedis } from '../redis/client.js';
+import { createJobStreamReporter } from './job-stream.js';
 
 export const worker = new Worker(
   queueName,
@@ -17,7 +18,12 @@ export const worker = new Worker(
         turnId,
         input,
       });
-      const result = await runAgentLoop({ turnId, sessionId, input });
+      const result = await runAgentLoop({
+        turnId,
+        sessionId,
+        input,
+        onResponseEvent: createJobStreamReporter(job),
+      });
       await sessionService.appendEvent(sessionId, 'turn.completed', {
         turnId,
         result,

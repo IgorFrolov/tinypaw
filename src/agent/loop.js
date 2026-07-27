@@ -81,7 +81,12 @@ const loadTool = async (call) => {
   };
 };
 
-export const runAgentLoop = async ({ turnId, sessionId, input }) => {
+export const runAgentLoop = async ({
+  turnId,
+  sessionId,
+  input,
+  onResponseEvent = async () => {},
+}) => {
   const storedConfig = (await configService.get('default')) || {};
   const config = { ...defaultConfig(), ...storedConfig };
   config.model = await resolveModel(config.model);
@@ -110,6 +115,7 @@ export const runAgentLoop = async ({ turnId, sessionId, input }) => {
       input: responseInput,
       tools,
       previousResponseId,
+      onEvent: (event) => onResponseEvent({ step, event }),
     });
 
     const functionCalls = response.output.filter(
