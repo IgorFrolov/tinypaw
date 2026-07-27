@@ -9,7 +9,7 @@
     "worker": "node src/queue/agent-worker.js",
     "gateway": "node src/gateway.js",
     "dev": "node --inspect src/cli.js",
-    "check": "node --check src/cli.js && node --check src/gateway-client.js && node --check src/gateway.js && node --check src/agent/loop.js && node --check src/openai-client.js && node --check src/queue/agent-worker.js && node --check src/queue/job-stream.js && node --check src/redis/functions.js && node --check src/services/session-service.js && node --check src/services/sandbox-service.js",
+    "check": "node --check src/cli.js && node --check src/gateway-client.js && node --check src/gateway.js && node --check src/agent/loop.js && node --check src/openai-client.js && node --check src/openai-websocket.js && node --check src/queue/agent-worker.js && node --check src/queue/job-stream.js && node --check src/redis/functions.js && node --check src/services/session-service.js && node --check src/services/sandbox-service.js",
     "test": "node --test",
     "rust:build": "cargo build --manifest-path rust-cli/Cargo.toml",
     "rust:check": "cargo fmt --manifest-path rust-cli/Cargo.toml --check && cargo clippy --manifest-path rust-cli/Cargo.toml --all-targets -- -D warnings",
@@ -22,6 +22,7 @@
     "bullmq": "^5",
     "dotenv": "^16",
     "ioredis": "^5",
-    "openai": "^6"
+    "openai": "^6",
+    "ws": "^8.21.1"
   }
 }

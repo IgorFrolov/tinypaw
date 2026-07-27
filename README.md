@@ -12,6 +12,7 @@ LM Studio.
 - Session events, leases, skills, configuration, and usage limits in Redis.
 - Multi-step Responses API loop with custom function tools.
 - Incremental model output from typed Responses API streaming events.
+- SSE and persistent WebSocket provider transports.
 - Hosted OpenAI and local loopback endpoints.
 - Automatic local model discovery through `GET /v1/models`.
 - Authenticated HTTPS turn submission with SSE lifecycle/result streaming.
@@ -25,6 +26,7 @@ Node/Rust/API client <── HTTPS/SSE ──> gateway
                                          └── enqueue ──> BullMQ ──> worker
                                                                        ├──> Redis 8
                                                                        └──> Responses API
+                                                                            (SSE/WebSocket)
 ```
 
 The worker currently exposes two tools to the model:
@@ -45,7 +47,8 @@ queue submission and session/skill APIs; only the worker calls the model.
   generating the documented development certificate.
 - One of:
   - an OpenAI API key;
-  - a local server implementing `/v1/models` and streaming `/v1/responses`.
+  - a local server implementing `/v1/models` and streaming `/v1/responses`
+    over SSE or WebSocket.
 
 ## Installation
 
@@ -78,6 +81,7 @@ default. Start its local server, then configure `.env`:
 OPENAI_API_KEY=
 OPENAI_BASE_URL=http://127.0.0.1:1234
 OPENAI_MODEL=
+OPENAI_TRANSPORT=sse
 ```
 
 Behavior in local mode:
@@ -94,9 +98,11 @@ Behavior in local mode:
 OPENAI_MODEL=google/gemma-4-12b
 ```
 
-The local server must support `stream: true` Responses requests, typed
-`response.created`, `response.output_text.delta`, and `response.completed`
-events, and custom function tools. These event shapes follow the
+The local server must support typed `response.created`,
+`response.output_text.delta`, and `response.completed` events and custom
+function tools. With `OPENAI_TRANSPORT=sse`, it must accept `stream: true`
+Responses requests; with `websocket`, it must accept `response.create`
+messages. These event shapes follow the
 [OpenAI streaming Responses guide](https://developers.openai.com/api/docs/guides/streaming-responses?api-mode=responses).
 LM Studio documents its endpoints in the
 [OpenAI compatibility guide](https://lmstudio.ai/docs/developer/openai-compat).
@@ -112,6 +118,7 @@ Leave `OPENAI_BASE_URL` empty and set the API key:
 OPENAI_API_KEY=your-api-key
 OPENAI_BASE_URL=
 OPENAI_MODEL=
+OPENAI_TRANSPORT=websocket
 ```
 
 When `OPENAI_MODEL` is empty in hosted mode, the harness uses
@@ -122,6 +129,29 @@ OPENAI_MODEL=gpt-5.6-terra
 ```
 
 For a non-loopback custom endpoint, an API key is still required.
+
+### Responses WebSocket mode
+
+Set `OPENAI_TRANSPORT=websocket` to use the
+[Responses API WebSocket mode](https://developers.openai.com/api/docs/guides/websocket-mode).
+The worker derives `wss://api.openai.com/v1/responses` for hosted OpenAI, or
+converts an HTTP(S) `OPENAI_BASE_URL` to `ws(s)` and appends `/responses`.
+Use `OPENAI_WEBSOCKET_URL` only when a compatible provider exposes a different
+full WebSocket endpoint:
+
+```dotenv
+OPENAI_TRANSPORT=websocket
+OPENAI_WEBSOCKET_URL=wss://provider.example/custom/responses
+```
+
+One WebSocket is opened per queued agent turn and reused across its sequential
+model/tool steps. Each step sends `response.create`; continuation sends only
+the new tool outputs plus `previous_response_id`. `stream` and `background`
+are omitted because streaming is implicit in WebSocket mode. The socket is
+closed when the turn completes or fails.
+
+This setting changes only the worker-to-provider transport. Node and Rust CLI
+clients continue to use HTTPS plus SSE with the tinypaw gateway.
 
 ## Running the harness
 
@@ -299,6 +329,7 @@ host, use:
 OPENAI_API_KEY=
 OPENAI_BASE_URL=http://host.docker.internal:1234
 OPENAI_MODEL=google/gemma-4-12b
+OPENAI_TRANSPORT=sse
 ```
 
 Build and start the full production stack:
@@ -383,6 +414,8 @@ npm start -- skill put reviewer
 | `OPENAI_API_KEY` | none | Hosted/custom API credential; optional for loopback endpoints. |
 | `OPENAI_BASE_URL` | OpenAI default | Custom API origin or base path. `/v1` is appended only to an origin-only URL. |
 | `OPENAI_MODEL` | provider-dependent | Hosted default is `gpt-5.6-luna`; local default is the first discovered model. |
+| `OPENAI_TRANSPORT` | `sse` | Worker provider transport: `sse` or `websocket`. |
+| `OPENAI_WEBSOCKET_URL` | derived | Optional full `ws://` or `wss://` Responses endpoint override. |
 | `OPENAI_TIMEOUT_MS` | `120000` hosted, `30000` local | OpenAI-compatible request timeout. |
 | `REDIS_HOST` | `localhost` | Redis hostname. |
 | `REDIS_PORT` | `6379` | Redis port. |
@@ -471,6 +504,15 @@ Make sure the local server is running and that this request succeeds:
 ```sh
 curl http://127.0.0.1:1234/v1/models
 ```
+
+### `OPENAI_TRANSPORT_INVALID`
+
+Set `OPENAI_TRANSPORT` to exactly `sse` or `websocket`.
+
+### `OPENAI_WEBSOCKET_URL_INVALID`
+
+When overriding the derived endpoint, provide a full `ws://` or `wss://` URL
+in `OPENAI_WEBSOCKET_URL`.
 
 ### `LOCAL_OPENAI_MODEL_NOT_FOUND`
 

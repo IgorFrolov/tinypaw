@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   consumeResponseStream,
+  getOpenAIConfig,
   isLocalOpenAIBaseURL,
   normalizeOpenAIBaseURL,
 } from '../src/openai-client.js';
@@ -36,6 +37,23 @@ test('rejects an invalid OpenAI-compatible URL', () => {
     () => normalizeOpenAIBaseURL('not-a-url'),
     /OPENAI_BASE_URL_INVALID/,
   );
+});
+
+test('rejects an unsupported provider transport', () => {
+  const originalTransport = process.env.OPENAI_TRANSPORT;
+  process.env.OPENAI_TRANSPORT = 'unsupported';
+  try {
+    assert.throws(
+      () => getOpenAIConfig(),
+      /OPENAI_TRANSPORT_INVALID/,
+    );
+  } finally {
+    if (originalTransport === undefined) {
+      delete process.env.OPENAI_TRANSPORT;
+    } else {
+      process.env.OPENAI_TRANSPORT = originalTransport;
+    }
+  }
 });
 
 test('consumes typed Responses API stream events', async () => {

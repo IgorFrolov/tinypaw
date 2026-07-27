@@ -17,6 +17,7 @@ The current implementation supports:
 - Redis-backed skills and JSON configuration;
 - a bounded multi-step function-calling loop;
 - typed Responses API streaming with incremental text output;
+- SSE and persistent WebSocket provider transports;
 - an authenticated HTTPS gateway with SSE model/job lifecycle streams;
 - built-in syntax, unit, and Redis integration checks.
 
@@ -35,7 +36,7 @@ changes small, explicit, and aligned with the existing service boundaries.
 - One model provider:
   - hosted OpenAI with an API key; or
   - an OpenAI-compatible server implementing at least `GET /v1/models` and
-    `POST /v1/responses`.
+    streaming `/v1/responses` over SSE or WebSocket.
 
 The project uses ES Modules (`"type": "module"`). Use `import`/`export`; do not
 introduce CommonJS `require()`.
@@ -45,6 +46,7 @@ introduce CommonJS `require()`.
 - `bullmq` 5.x: queue and worker.
 - `ioredis` 5.x: primary Redis client and BullMQ connections.
 - `openai` 6.x: Responses API client and model listing.
+- `ws` 8.x: Node 20-compatible Responses WebSocket transport.
 - `dotenv` 16.x: `.env` loading.
 - `node:test`: built-in test runner; no third-party test framework.
 
@@ -57,6 +59,7 @@ introduce CommonJS `require()`.
 │   ├── gateway-client.js
 │   ├── gateway.js
 │   ├── openai-client.js
+│   ├── openai-websocket.js
 │   ├── agent/
 │   │   └── loop.js
 │   ├── queue/
@@ -78,6 +81,7 @@ introduce CommonJS `require()`.
 │   ├── job-stream.test.js
 │   ├── openai-client.test.js
 │   ├── openai-stream.test.js
+│   ├── openai-websocket.test.js
 │   ├── redis-functions.test.js
 │   └── redis-services.test.js
 ├── rust-cli/
@@ -105,7 +109,8 @@ introduce CommonJS `require()`.
 | `src/cli.js` | Thin CLI parsing, interactive input, remote command output, and exit codes. |
 | `src/gateway-client.js` | Node HTTPS client configuration, Bearer authentication, streamed text-delta/result parsing, JSON APIs, and TLS trust. |
 | `src/gateway.js` | HTTPS termination, authenticated turn/session/skill APIs, scoped SSE authorization, BullMQ model-event polling, and gateway shutdown. |
-| `src/openai-client.js` | Provider URL normalization, client/model discovery, typed Responses stream consumption, and completed-response reconstruction. |
+| `src/openai-client.js` | Provider URL normalization, transport selection, client/model discovery, typed Responses stream consumption, and completed-response reconstruction. |
+| `src/openai-websocket.js` | Persistent Responses WebSocket connection, `response.create` framing, sequential event streams, timeouts, and socket shutdown. |
 | `src/agent/loop.js` | Per-turn limits, model/tool loop, built-in tool dispatch, and agent event recording. |
 | `src/queue/connection.js` | Dedicated ioredis connection and queue name for BullMQ. |
 | `src/queue/agent-queue.js` | Queue construction, turn enqueueing, polling, result extraction, and queue shutdown. |
@@ -155,7 +160,7 @@ HTTPS gateway and never connect to Redis, BullMQ, or the model provider.
 8. `runAgentLoop` loads defaults and the optional Redis `default`
    configuration namespace.
 9. The loop resolves the model, consumes one step and input bytes, then calls
-   `POST /v1/responses` with `stream: true`.
+   the Responses API through HTTP/SSE or a persistent WebSocket.
 10. The worker normalizes `response.created`, `response.output_text.delta`,
     and `response.completed` into ordered BullMQ job progress.
 11. The gateway polls that progress and replays unseen events over its SSE
@@ -493,6 +498,11 @@ server-side direct Redis operations.
 Provider configuration comes from process environment variables loaded through
 `dotenv/config`. The application does not read `local.json`.
 
+`OPENAI_TRANSPORT` selects `sse` (default) or `websocket`. In WebSocket mode,
+the worker opens one provider socket per agent-loop invocation and reuses it
+for sequential tool continuations. The gateway and both CLIs still communicate
+over HTTPS/SSE; this setting affects only worker-to-provider traffic.
+
 ### Base URL Normalization
 
 `normalizeOpenAIBaseURL()`:
@@ -548,7 +558,7 @@ settings.
 
 ### Responses API Requirements
 
-The provider must support:
+For the default `sse` transport, the provider must support:
 
 - `POST /v1/responses` with `stream: true`;
 - typed `response.created`, `response.output_text.delta`, and
@@ -559,12 +569,20 @@ The provider must support:
 - `previous_response_id` for tool-call continuation;
 - strict function tools for the built-in tool loop.
 
+For `OPENAI_TRANSPORT=websocket`, the provider must instead accept a persistent
+WebSocket at the endpoint derived from `OPENAI_BASE_URL`, or at the full
+`OPENAI_WEBSOCKET_URL` override. Each request is a `response.create` client
+event. `stream` and `background` are not sent. Only one response is in flight
+on a socket, and tool continuations reuse it with `previous_response_id` and
+incremental `function_call_output` input.
+
 The client derives `response.output_text` from the completed response content,
 falling back to accumulated deltas. Failed, incomplete, malformed, or
 unterminated streams become `OPENAI_REQUEST_FAILED`.
 
-Requests currently use `store: true` and `stream: true`. For hosted providers
-this can have data retention implications. Treat any future change to
+Requests currently use `store: true`; SSE requests also use `stream: true`,
+while streaming is implicit over WebSocket. For hosted providers this can have
+data retention implications. Treat any future change to
 persistence, Zero Data Retention, or manual history replay as a deliberate API
 design change.
 
@@ -575,6 +593,8 @@ design change.
 | `OPENAI_API_KEY` | none | Required for hosted and non-loopback endpoints; optional for loopback. |
 | `OPENAI_BASE_URL` | OpenAI SDK default | Set to an OpenAI-compatible endpoint. |
 | `OPENAI_MODEL` | provider-dependent | Hosted: `gpt-5.6-luna`; local: first `/v1/models` ID. |
+| `OPENAI_TRANSPORT` | `sse` | Provider transport: `sse` or `websocket`. |
+| `OPENAI_WEBSOCKET_URL` | derived | Optional full `ws://` or `wss://` endpoint override. |
 | `OPENAI_TIMEOUT_MS` | hosted `120000`, local `30000` | Request timeout in milliseconds. |
 | `REDIS_HOST` | `localhost` | Used by both application and BullMQ clients. |
 | `REDIS_PORT` | `6379` | Parsed as a number. |
@@ -876,6 +896,8 @@ ERROR_INVALID_TOKEN
 
 ```text
 OPENAI_BASE_URL_INVALID
+OPENAI_TRANSPORT_INVALID
+OPENAI_WEBSOCKET_URL_INVALID
 OPENAI_API_KEY_MISSING
 OPENAI_MODELS_REQUEST_FAILED: <message>
 LOCAL_OPENAI_MODEL_NOT_FOUND
@@ -908,6 +930,7 @@ distinction when changing behavior.
 - `src/gateway.js`;
 - `src/agent/loop.js`;
 - `src/openai-client.js`;
+- `src/openai-websocket.js`;
 - `src/queue/agent-worker.js`;
 - `src/queue/job-stream.js`;
 - `src/redis/functions.js`;
@@ -925,11 +948,17 @@ also run `node --check <changed-file>` or expand the check script.
 - trailing slash handling;
 - loopback detection;
 - invalid URL rejection;
+- invalid provider-transport rejection;
 - completed response reconstruction from typed stream events;
 - failed and unterminated stream rejection.
 
 `test/openai-stream.test.js` runs a loopback OpenAI-compatible SSE server and
 verifies `stream: true`, delta delivery, and completed-response reconstruction.
+
+`test/openai-websocket.test.js` runs a loopback Responses WebSocket server and
+verifies endpoint derivation, Bearer authentication, `response.create`
+framing, omission of `stream`/`background`, delta delivery, and reuse of one
+socket for `previous_response_id` tool continuation.
 
 `test/gateway.test.js` uses a loopback HTTP server and a mock queue to verify:
 
@@ -999,6 +1028,7 @@ Use proportionate manual smoke tests when changing these areas.
 | --- | --- |
 | CLI parsing/output | `npm run check`, `npm start -- help`, targeted gateway command. |
 | Provider URL/model logic | `npm run check`, `node --test test/openai-client.test.js`, worker smoke test. |
+| Provider WebSocket mode | `npm run check`, `node --test test/openai-websocket.test.js`, and a multi-step worker smoke test. |
 | Agent loop/tools | `npm run check`, `npm test`, mock or local Responses API tool-call smoke test. |
 | Redis services/functions | `npm test` against real Redis. |
 | Queue/worker | `npm run check`, start worker, submit a real or controlled job. |
@@ -1094,6 +1124,8 @@ Use proportionate manual smoke tests when changing these areas.
 - Each application process loads or replaces the `tinypaw` Redis Function
   library on its first atomic operation.
 - Responses requests use `store: true`.
+- WebSocket mode uses one sequential provider connection per queued turn; it
+  does not multiplex concurrent responses on one socket.
 - The OpenAI client is cached after first creation.
 - Tool results are stored in session events and sent back to the model; do not
   put secrets in skills/config unless this is intended.

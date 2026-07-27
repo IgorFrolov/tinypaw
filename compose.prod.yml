@@ -17,6 +17,8 @@ x-node-environment: &node-environment
   OPENAI_API_KEY: "${OPENAI_API_KEY:-}"
   OPENAI_BASE_URL: "${OPENAI_BASE_URL:-}"
   OPENAI_MODEL: "${OPENAI_MODEL:-}"
+  OPENAI_TRANSPORT: "${OPENAI_TRANSPORT:-sse}"
+  OPENAI_WEBSOCKET_URL: "${OPENAI_WEBSOCKET_URL:-}"
   OPENAI_TIMEOUT_MS: "${OPENAI_TIMEOUT_MS:-}"
 
 x-node-service: &node-service
