@@ -3,9 +3,9 @@
 ## Purpose
 
 This repository contains **tinypaw**, a small but functional queue-backed agent
-harness. It accepts prompts through a CLI, queues turns in BullMQ, processes
-them in a separate worker, calls an OpenAI-compatible Responses API, and stores
-state in Redis.
+harness. It accepts prompts through an HTTPS gateway from either CLI, queues
+turns in BullMQ, processes them in a separate worker, calls an OpenAI-compatible
+Responses API, and stores state in Redis.
 
 The current implementation supports:
 
@@ -16,6 +16,8 @@ The current implementation supports:
 - session leases for per-session mutual exclusion;
 - Redis-backed skills and JSON configuration;
 - a bounded multi-step function-calling loop;
+- typed Responses API streaming with incremental text output;
+- an authenticated HTTPS gateway with SSE model/job lifecycle streams;
 - built-in syntax, unit, and Redis integration checks.
 
 This is still a minimal harness, not a general-purpose agent framework. Keep
@@ -27,6 +29,9 @@ changes small, explicit, and aligned with the existing service boundaries.
 - npm.
 - Redis 8 is the documented development target.
 - Docker Compose is optional but is the standard way to start Redis locally.
+- Rust 1.88 or newer is required only for the optional Rust CLI.
+- The gateway requires a TLS certificate and matching private key. OpenSSL is
+  optional and is used only by the documented development-certificate command.
 - One model provider:
   - hosted OpenAI with an API key; or
   - an OpenAI-compatible server implementing at least `GET /v1/models` and
@@ -49,13 +54,16 @@ introduce CommonJS `require()`.
 .
 ├── src/
 │   ├── cli.js
+│   ├── gateway-client.js
+│   ├── gateway.js
 │   ├── openai-client.js
 │   ├── agent/
 │   │   └── loop.js
 │   ├── queue/
 │   │   ├── connection.js
 │   │   ├── agent-queue.js
-│   │   └── agent-worker.js
+│   │   ├── agent-worker.js
+│   │   └── job-stream.js
 │   ├── redis/
 │   │   ├── client.js
 │   │   └── functions.js
@@ -65,8 +73,21 @@ introduce CommonJS `require()`.
 │       ├── session-service.js
 │       └── skill-service.js
 ├── test/
+│   ├── gateway.test.js
+│   ├── gateway-client.test.js
+│   ├── job-stream.test.js
 │   ├── openai-client.test.js
+│   ├── openai-stream.test.js
+│   ├── redis-functions.test.js
 │   └── redis-services.test.js
+├── rust-cli/
+│   ├── src/
+│   │   ├── config.rs
+│   │   ├── gateway.rs
+│   │   ├── main.rs
+│   ├── Cargo.toml
+│   ├── Cargo.lock
+│   └── README.md
 ├── .env.example
 ├── .env.production.example
 ├── .dockerignore
@@ -81,62 +102,74 @@ introduce CommonJS `require()`.
 
 | Module | Responsibility |
 | --- | --- |
-| `src/cli.js` | CLI parsing, interactive input, job submission, job polling, session/skill inspection, and `doctor`. |
-| `src/openai-client.js` | Provider URL normalization, loopback detection, client construction, model discovery, model resolution, and Responses API calls. |
+| `src/cli.js` | Thin CLI parsing, interactive input, remote command output, and exit codes. |
+| `src/gateway-client.js` | Node HTTPS client configuration, Bearer authentication, streamed text-delta/result parsing, JSON APIs, and TLS trust. |
+| `src/gateway.js` | HTTPS termination, authenticated turn/session/skill APIs, scoped SSE authorization, BullMQ model-event polling, and gateway shutdown. |
+| `src/openai-client.js` | Provider URL normalization, client/model discovery, typed Responses stream consumption, and completed-response reconstruction. |
 | `src/agent/loop.js` | Per-turn limits, model/tool loop, built-in tool dispatch, and agent event recording. |
 | `src/queue/connection.js` | Dedicated ioredis connection and queue name for BullMQ. |
 | `src/queue/agent-queue.js` | Queue construction, turn enqueueing, polling, result extraction, and queue shutdown. |
 | `src/queue/agent-worker.js` | Job processing, session creation, lease ownership, turn lifecycle events, and graceful shutdown. |
+| `src/queue/job-stream.js` | Normalized Responses event publication through ordered BullMQ job progress and gateway replay filtering. |
 | `src/redis/client.js` | Lazily connected application Redis client and shutdown logic. |
 | `src/redis/functions.js` | Redis Function library and atomic operations for sessions, leases, events, and sandbox counters. |
 | `src/services/session-service.js` | Session CRUD-like operations, event reads, listing, and lease API. |
 | `src/services/sandbox-service.js` | Atomic step/tool/byte budget accounting. |
 | `src/services/config-service.js` | JSON configuration namespace reads and writes. |
 | `src/services/skill-service.js` | Skill reads, writes, and listing. |
+| `rust-cli/src/main.rs` | Rust CLI parsing, interactive input, command output, and exit codes. |
+| `rust-cli/src/config.rs` | Rust CLI gateway URL, token-file, CA, and timeout configuration. |
+| `rust-cli/src/gateway.rs` | Blocking HTTPS API client, streamed text-delta/terminal SSE parser, and remote session/skill access. |
 
 ## Process Model
 
-The CLI and worker are separate processes.
+The Node CLI, Rust CLI, gateway, and worker are separate processes.
 
 ```text
-CLI process
-  └─ Queue.add("turn", jobData)
-       └─ Redis/BullMQ
-            └─ Worker process
-                 ├─ ensure session
-                 ├─ acquire session lease
-                 ├─ run agent loop
-                 ├─ append lifecycle events
-                 └─ release session lease
+Node/Rust CLI <── HTTPS/SSE ──> Gateway process
+                                   ├─ session/skill services ──> Redis
+                                   └─ Queue.add("turn", jobData)
+                                                └─ Redis/BullMQ
+                                                     └─ Worker process
+                                                          ├─ ensure session
+                                                          ├─ acquire lease
+                                                          ├─ run agent loop
+                                                          ├─ append events
+                                                          └─ release lease
 ```
 
-`chat` and `run` do not execute the model directly. They require
-`npm run worker` to be running against the same Redis instance and queue name.
+`chat` and `run` do not execute the model directly. Both CLIs require the
+HTTPS gateway and never connect to Redis, BullMQ, or the model provider.
 
 ## End-to-End Turn Flow
 
-1. `src/cli.js` creates a random `turnId`.
-2. It uses the supplied `--session` value or generates
-   `sess_<random-uuid>`.
-3. It enqueues a BullMQ job named `turn`.
-4. The CLI polls the job every 250 ms until it completes, fails, disappears,
-   or exceeds `JOB_TIMEOUT_MS`.
+1. The CLI sends `POST /v1/turns` with the prompt and optional session ID.
+2. The gateway creates `turnId` and a session ID when one was not supplied.
+3. The gateway enqueues a BullMQ job named `turn`.
+4. The CLI opens the returned scoped SSE URL; by default the gateway polls the
+   job every 250 ms until it completes, fails, or disappears, while the client
+   enforces `JOB_TIMEOUT_MS`.
 5. The worker ensures the session exists.
 6. The worker acquires a 300-second session lease.
 7. It appends `turn.started`.
 8. `runAgentLoop` loads defaults and the optional Redis `default`
    configuration namespace.
 9. The loop resolves the model, consumes one step and input bytes, then calls
-   `POST /v1/responses`.
-10. It records `llm.response`.
-11. If the response contains no function calls, `response.output_text` becomes
-    the job result.
-12. If function calls exist, the loop accounts for them, dispatches allowed
+   `POST /v1/responses` with `stream: true`.
+10. The worker normalizes `response.created`, `response.output_text.delta`,
+    and `response.completed` into ordered BullMQ job progress.
+11. The gateway polls that progress and replays unseen events over its SSE
+    connection; both CLIs print text deltas immediately.
+12. The loop reconstructs the completed response and records `llm.response`.
+13. If the response contains no function calls, its completed output text
+    becomes the job result.
+14. If function calls exist, the loop accounts for them, dispatches allowed
     tools, records tool events, and sends `function_call_output` items in a
     follow-up request using `previous_response_id`.
-13. The worker appends `turn.completed` or `turn.failed`.
-14. The worker releases the lease in `finally`.
-15. BullMQ stores the return value; the CLI prints it.
+15. The worker appends `turn.completed` or `turn.failed`.
+16. The worker releases the lease in `finally`.
+17. BullMQ stores the return value; the gateway emits it in `completed` and
+    the CLI prints it.
 
 ## Queue Contract
 
@@ -157,9 +190,65 @@ Queue behavior:
 - no retry backoff is configured;
 - the latest 100 completed jobs are retained;
 - the latest 100 failed jobs are retained;
-- the CLI polls rather than using `QueueEvents`;
-- the CLI reads successful output from `job.returnvalue`;
-- timeout does not cancel a still-running BullMQ job.
+- supported model events are stored in ordered `job.progress.events`;
+- the gateway polls rather than using `QueueEvents`;
+- the gateway emits unseen progress as `response.created`,
+  `response.output_text.delta`, and `response.completed`;
+- the gateway reads successful output from `job.returnvalue` and emits SSE;
+- a client timeout or disconnect does not cancel a still-running BullMQ job.
+
+## HTTPS Gateway Contract
+
+`src/gateway.js` exposes:
+
+```text
+GET  /health
+POST /v1/turns
+GET  /v1/turns/<jobId>/events
+GET  /v1/sessions
+GET  /v1/sessions/<sessionId>
+GET  /v1/skills
+GET  /v1/skills/<name>
+PUT  /v1/skills/<name>
+```
+
+`POST /v1/turns` requires `Authorization: Bearer <GATEWAY_API_TOKEN>` and a
+JSON body:
+
+```json
+{
+  "input": "required non-empty prompt",
+  "sessionId": "optional-session-id"
+}
+```
+
+It enqueues the `turn` job contract described above and responds with HTTP 202:
+
+```json
+{
+  "jobId": "bullmq-job-id",
+  "turnId": "uuid",
+  "sessionId": "provided-or-generated",
+  "eventsUrl": "/v1/turns/<jobId>/events?token=<job-scoped-token>"
+}
+```
+
+The SSE endpoint accepts either the main Bearer token or the scoped HMAC token
+from `eventsUrl`. Streams use `text/event-stream`, send comment heartbeats,
+emit `state` when the BullMQ state changes, replay normalized model events from
+BullMQ progress, then emit turn-level `completed`, `failed`, or `error` and
+close. A model-level `response.completed` is not terminal for the turn because
+the agent may still execute tools and start another model step. Scoped tokens
+are derived from the API token and job ID; they do not authorize other jobs or
+turn submission.
+
+All session and skill endpoints require the main Bearer token. Session
+endpoints expose the same list and 50-event detail views as `sessionService`.
+Skill writes accept `{ "content": "non-empty string" }`.
+
+`GET /health` is unauthenticated for the container healthcheck and waits for
+the BullMQ queue connection. The gateway does not call the model provider
+directly.
 
 The BullMQ connection must use `maxRetriesPerRequest: null`. Do not replace it
 with the application Redis client without preserving this setting.
@@ -397,7 +486,7 @@ key and throws `INVALID_CONFIG:<namespace>` for malformed JSON.
 
 Configurations do not expire. There is currently no config CLI command.
 Configuration writes are available only through `configService.set()` or
-direct Redis operations.
+server-side direct Redis operations.
 
 ## Provider Configuration
 
@@ -454,23 +543,30 @@ Hosted/non-loopback behavior:
 - an empty model resolves to `gpt-5.6-luna`.
 
 The OpenAI SDK client is a module singleton. Environment changes made after its
-first use do not rebuild the client. Restart the CLI/worker after editing
-provider settings.
+first use do not rebuild the client. Restart the worker after editing provider
+settings.
 
 ### Responses API Requirements
 
 The provider must support:
 
-- non-streaming `POST /v1/responses`;
-- `response.output`;
-- `response.output_text`;
+- `POST /v1/responses` with `stream: true`;
+- typed `response.created`, `response.output_text.delta`, and
+  `response.completed` SSE events;
+- a complete response with `response.output` inside
+  `response.completed.response`;
 - function call output items;
 - `previous_response_id` for tool-call continuation;
 - strict function tools for the built-in tool loop.
 
-Requests currently use `store: true`. For hosted providers this can have data
-retention implications. Treat any future change to persistence, Zero Data
-Retention, or manual history replay as a deliberate API design change.
+The client derives `response.output_text` from the completed response content,
+falling back to accumulated deltas. Failed, incomplete, malformed, or
+unterminated streams become `OPENAI_REQUEST_FAILED`.
+
+Requests currently use `store: true` and `stream: true`. For hosted providers
+this can have data retention implications. Treat any future change to
+persistence, Zero Data Retention, or manual history replay as a deliberate API
+design change.
 
 ## Environment Variable Reference
 
@@ -484,14 +580,31 @@ Retention, or manual history replay as a deliberate API design change.
 | `REDIS_PORT` | `6379` | Parsed as a number. |
 | `REDIS_PASSWORD` | none | Empty string becomes `undefined`. |
 | `REDIS_CONNECT_TIMEOUT_MS` | `3000` | Application Redis client only. |
-| `QUEUE_NAME` | `agent` | Must match between CLI and worker. |
+| `QUEUE_NAME` | `agent` | Must match between gateway and worker. |
 | `MAX_RETRIES` | `1` | BullMQ job attempts, not retries after CLI timeout. |
 | `WORKER_CONCURRENCY` | `1` | Worker concurrency. |
-| `JOB_TIMEOUT_MS` | `120000` | CLI polling deadline. |
+| `JOB_TIMEOUT_MS` | `120000` | CLI terminal-SSE wait deadline. |
 | `MAX_AGENT_STEPS` | `6` | Responses calls per turn. |
 | `MAX_TOOL_CALLS` | `8` | Function calls per turn. |
 | `MAX_AGENT_BYTES` | `32768` | Accounted request/tool-output bytes per turn. |
 | `SESSION_TTL_SECONDS` | `604800` | Session, event, and sandbox TTL. |
+| `GATEWAY_URL` | `https://localhost:8443` | Node/Rust CLI gateway base URL; HTTPS is required. |
+| `GATEWAY_API_TOKEN` | none | Bearer token used by direct gateway/CLI processes. |
+| `GATEWAY_API_TOKEN_FILE` | none | Bearer-token file; used by the gateway, production Docker secrets, and both CLIs. |
+| `GATEWAY_CA_CERT_FILE` | none | Additional PEM CA certificate for both CLIs. |
+| `GATEWAY_CONNECT_TIMEOUT_MS` | `3000` | CLI HTTPS connection timeout. |
+| `GATEWAY_HOST` | `0.0.0.0` | HTTPS listen address. |
+| `GATEWAY_PORT` | `8443` | HTTPS listen port. |
+| `GATEWAY_TLS_CERT_FILE` | none | Required PEM certificate chain. |
+| `GATEWAY_TLS_KEY_FILE` | none | Required PEM private key. |
+| `GATEWAY_MAX_BODY_BYTES` | `65536` | Maximum JSON body size. |
+| `GATEWAY_POLL_INTERVAL_MS` | `250` | SSE BullMQ polling interval. |
+| `GATEWAY_HEARTBEAT_MS` | `15000` | SSE heartbeat interval. |
+| `GATEWAY_BIND_ADDRESS` | `0.0.0.0` | Production Compose host bind address. |
+| `GATEWAY_HTTPS_PORT` | `8443` | Production Compose published HTTPS port. |
+| `GATEWAY_INTERNAL_URL` | `https://gateway:8443` | Gateway URL used by the production CLI container; hostname must match TLS. |
+| `APP_IMAGE` | `tinypaw:latest` | Production Compose image tag shared by worker, gateway, and CLI. |
+| `REDIS_VOLUME_NAME` | `tinypaw-redis-data` | Production Compose named volume for Redis persistence. |
 
 Keep `.env.example` synchronized whenever adding, removing, or renaming an
 environment variable. Keep `.env.production.example` synchronized with
@@ -499,7 +612,7 @@ production Compose interpolation and container-specific provider examples.
 
 ## Production Containers
 
-`Dockerfile` builds the shared worker/CLI image:
+`Dockerfile` builds the shared worker/gateway/CLI image:
 
 - build and runtime base: `node:22-alpine`;
 - dependencies installed with `npm ci --omit=dev`;
@@ -535,11 +648,29 @@ production Compose interpolation and container-specific provider examples.
 - attached to `backend` for Redis and `egress` for provider access;
 - maps `host.docker.internal` to `host-gateway` for Linux compatibility.
 
+### `gateway`
+
+- uses the shared production image and runs `node src/gateway.js`;
+- publishes container port 8443 through `GATEWAY_HTTPS_PORT`;
+- reads its API token, TLS certificate, and TLS private key from explicitly
+  granted Docker secrets;
+- requires TLS 1.2 or newer;
+- exposes unauthenticated `/health` and authenticated turn/SSE endpoints;
+- uses `backend` for Redis and a separate `ingress` network for the published
+  HTTPS port;
+- does not join the provider `egress` network;
+- inherits the read-only filesystem, non-root user, dropped capabilities,
+  `no-new-privileges`, and rotating logs.
+
 ### `cli`
 
 - uses the same image and security settings;
 - assigned to the `tools` profile so it does not stay running during normal
   `up`;
+- depends on the gateway healthcheck and joins only the `ingress` network;
+- receives only the gateway token/certificate secrets and no Redis password
+  or model-provider credentials;
+- uses `GATEWAY_INTERNAL_URL`, whose hostname must match the certificate;
 - uses `node src/cli.js` as its entrypoint;
 - intended for `docker compose ... run --rm cli <command>`;
 - has TTY/stdin enabled for interactive `chat` and `skill put`.
@@ -590,8 +721,9 @@ Current functions:
 `executeRedisFunction()` loads the complete library with
 `FUNCTION LOAD REPLACE` once per application client and invokes named
 functions with `FCALL`. If Redis reports that a function is missing, the
-helper reloads the library and retries the call once. Redis persists loaded
-functions with the database.
+helper reloads the library and retries the call once. Redis persists function
+libraries through its configured RDB/AOF persistence rather than as ordinary
+application keys.
 
 When modifying functions:
 
@@ -600,7 +732,7 @@ When modifying functions:
 - convert numeric arguments using `tonumber`;
 - preserve atomic rollback of rejected sandbox increments;
 - refresh TTLs consistently;
-- map script sentinel strings to stable JavaScript errors;
+- map function sentinel strings to stable JavaScript errors;
 - add or update integration tests against real Redis.
 
 ## Commands
@@ -620,6 +752,7 @@ cp .env.production.example .env.production
 docker compose --env-file .env.production -f compose.prod.yml up -d --build
 docker compose --env-file .env.production -f compose.prod.yml run --rm cli doctor
 docker compose --env-file .env.production -f compose.prod.yml logs -f worker
+docker compose --env-file .env.production -f compose.prod.yml logs -f gateway
 docker compose --env-file .env.production -f compose.prod.yml down
 ```
 
@@ -627,6 +760,7 @@ docker compose --env-file .env.production -f compose.prod.yml down
 
 ```sh
 npm run worker
+npm run gateway
 npm start -- doctor
 npm start -- run "<prompt>" [--session <id>]
 npm start -- chat [--session <id>]
@@ -635,6 +769,11 @@ npm start -- session show <id>
 npm start -- skill list
 npm start -- skill get <name>
 npm start -- skill put <name> ["<content>"]
+
+npm run rust:build
+rust-cli/target/debug/tinypaw-rs doctor
+rust-cli/target/debug/tinypaw-rs run "<prompt>" [--session <id>]
+rust-cli/target/debug/tinypaw-rs chat [--session <id>]
 ```
 
 ### Development and Validation
@@ -643,10 +782,12 @@ npm start -- skill put <name> ["<content>"]
 npm run dev
 npm run check
 npm test
+npm run rust:check
+npm run rust:test
 ```
 
 `npm run dev` starts the CLI under the Node inspector. It does not start a
-worker.
+worker or gateway.
 
 ## CLI Behavior and Exit Codes
 
@@ -655,9 +796,10 @@ worker.
 - `run` requires a non-empty prompt;
 - an empty line exits `chat`;
 - per-turn errors inside `chat` are printed and the interactive loop continues;
-- `doctor` sets a non-zero exit code for Redis/provider failures or a missing
-  required API key;
-- `doctor` does not verify that a worker is running;
+- `doctor` sets a non-zero exit code for gateway TLS/readiness failures or a
+  missing gateway API token;
+- `doctor` verifies the gateway queue connection through `/health`, but does
+  not verify that a worker is consuming jobs;
 - `doctor` does not submit a test inference;
 - `session show` prints JSON;
 - `session list` prints a table sorted by `updatedAt` descending.
@@ -675,6 +817,42 @@ JOB_NOT_FOUND
 JOB_FAILED
 JOB_TIMEOUT:<jobId>
 UNKNOWN_COMMAND:<command>
+```
+
+### Gateway
+
+```text
+UNAUTHORIZED
+PROMPT_REQUIRED
+SESSION_ID_INVALID
+INVALID_JSON
+REQUEST_TOO_LARGE
+JOB_NOT_FOUND
+NOT_FOUND
+INTERNAL_ERROR
+GATEWAY_API_TOKEN_REQUIRED
+GATEWAY_TLS_FILES_REQUIRED
+GATEWAY_URL_INVALID
+GATEWAY_HTTPS_REQUIRED
+GATEWAY_CA_CERT_INVALID
+GATEWAY_API_TOKEN_FILE_READ_FAILED:<path>
+GATEWAY_CA_CERT_READ_FAILED:<path>
+GATEWAY_CONNECT_TIMEOUT
+GATEWAY_CLIENT_FAILED
+GATEWAY_HEALTH_FAILED
+GATEWAY_UNHEALTHY
+GATEWAY_TURN_SUBMIT_FAILED
+GATEWAY_SSE_REQUEST_FAILED
+GATEWAY_EVENTS_URL_INVALID
+GATEWAY_SSE_CONTENT_TYPE_INVALID
+GATEWAY_SSE_INVALID_EVENT
+GATEWAY_SSE_READ_FAILED
+GATEWAY_STREAM_ENDED
+GATEWAY_SESSION_LIST_FAILED
+GATEWAY_SESSION_GET_FAILED
+GATEWAY_SKILL_LIST_FAILED
+GATEWAY_SKILL_GET_FAILED
+GATEWAY_SKILL_PUT_FAILED
 ```
 
 ### Session and Limits
@@ -726,9 +904,12 @@ distinction when changing behavior.
 `npm run check` currently runs `node --check` on:
 
 - `src/cli.js`;
+- `src/gateway-client.js`;
+- `src/gateway.js`;
 - `src/agent/loop.js`;
 - `src/openai-client.js`;
 - `src/queue/agent-worker.js`;
+- `src/queue/job-stream.js`;
 - `src/redis/functions.js`;
 - `src/services/session-service.js`;
 - `src/services/sandbox-service.js`.
@@ -743,9 +924,33 @@ also run `node --check <changed-file>` or expand the check script.
 - origin-only base URL normalization;
 - trailing slash handling;
 - loopback detection;
-- invalid URL rejection.
+- invalid URL rejection;
+- completed response reconstruction from typed stream events;
+- failed and unterminated stream rejection.
 
-It does not make external API requests.
+`test/openai-stream.test.js` runs a loopback OpenAI-compatible SSE server and
+verifies `stream: true`, delta delivery, and completed-response reconstruction.
+
+`test/gateway.test.js` uses a loopback HTTP server and a mock queue to verify:
+
+- unauthenticated readiness;
+- required Bearer authentication for submission;
+- request body size enforcement;
+- turn enqueueing and scoped SSE URL generation;
+- `state`, normalized Responses, and turn-level terminal event framing;
+- invalid scoped-token rejection and missing-job handling;
+- authenticated session reads and skill reads/writes.
+
+`test/gateway-client.test.js` verifies:
+
+- HTTPS-only URL validation and timeout configuration;
+- Bearer token normalization;
+- cross-origin SSE URL rejection before authorization;
+- completed, failed, and malformed terminal SSE events;
+- `response.output_text.delta` decoding.
+
+`test/job-stream.test.js` verifies supported event filtering, ordering, and
+unseen-progress replay.
 
 `test/redis-functions.test.js` verifies:
 
@@ -753,6 +958,10 @@ It does not make external API requests.
 - `FCALL` key and argument ordering;
 - one-time recovery when Redis reports a missing function;
 - rejection of unknown function names before a Redis command is sent.
+
+The Rust CLI uses `cargo test` for gateway URL validation, SSE text-delta and
+terminal-event parsing, and CLI option parsing.
+`npm run rust:check` enforces `cargo fmt --check` and warning-free Clippy.
 
 ### Redis Integration Tests
 
@@ -771,7 +980,7 @@ Tests generate UUID-suffixed Redis keys and remove their own keys in `after`.
 
 There is currently no committed automated test for:
 
-- BullMQ CLI-to-worker completion;
+- HTTPS gateway-to-worker completion as an automated test;
 - worker shutdown signals;
 - hosted OpenAI inference;
 - live local model inference;
@@ -788,20 +997,21 @@ Use proportionate manual smoke tests when changing these areas.
 
 | Change area | Minimum validation |
 | --- | --- |
-| CLI parsing/output | `npm run check`, `npm start -- help`, targeted command. |
-| Provider URL/model logic | `npm run check`, `node --test test/openai-client.test.js`, `npm start -- doctor`. |
+| CLI parsing/output | `npm run check`, `npm start -- help`, targeted gateway command. |
+| Provider URL/model logic | `npm run check`, `node --test test/openai-client.test.js`, worker smoke test. |
 | Agent loop/tools | `npm run check`, `npm test`, mock or local Responses API tool-call smoke test. |
 | Redis services/functions | `npm test` against real Redis. |
 | Queue/worker | `npm run check`, start worker, submit a real or controlled job. |
-| Environment variables | Update `.env.example`, README, and this file; run `doctor`. |
-| Docker Redis | `docker compose config`, `docker compose up -d redis`, `doctor`. |
-| Production image/Compose | Render with `.env.production.example`, build the image, start an isolated project, run production CLI/worker smoke tests, and verify volume persistence. |
+| HTTPS/SSE gateway | `npm run check`, `node --test test/gateway.test.js`, render Compose, and run an HTTPS/SSE container smoke test. |
+| Environment variables | Update `.env.example`, README, and this file; validate the affected process and run CLI `doctor` for gateway-client settings. |
+| Docker Redis | `docker compose config`, `docker compose up -d redis`, Redis integration tests. |
+| Production image/Compose | Render with `.env.production.example`, build the image, start an isolated project, run production CLI/gateway/worker smoke tests, and verify volume persistence. |
 
 ## Development Conventions
 
 - Use modern JavaScript and ES Modules.
-- Prefer small service methods over Redis calls scattered through CLI/worker
-  code.
+- Prefer small service methods over Redis calls scattered through
+  gateway/worker code.
 - Keep key prefixes under `harness:` to avoid collisions.
 - Use `SCAN` rather than `KEYS` in production-facing list methods.
 - Use Redis Functions for multi-command state transitions that must remain
@@ -810,8 +1020,9 @@ Use proportionate manual smoke tests when changing these areas.
 - Keep provider-specific behavior in `openai-client.js`.
 - Keep queue lifecycle behavior in `src/queue`.
 - Keep agent/tool behavior in `src/agent/loop.js`.
-- Keep CLI commands thin; move reusable data logic into services.
-- Preserve graceful shutdown of Redis and worker connections.
+- Keep CLI commands thin; put reusable client protocol logic in
+  `gateway-client.js` and server-side data logic in services.
+- Preserve graceful shutdown of Redis, queue, gateway, and worker connections.
 - Do not log API keys, Redis passwords, or raw authorization headers.
 - Keep `.env` and `node_modules` untracked.
 - Update README and `.env.example` with any user-visible behavior or new
@@ -824,8 +1035,8 @@ Use proportionate manual smoke tests when changing these areas.
 1. Add usage text.
 2. Add a switch branch in `main()`.
 3. Keep parsing and output in the CLI.
-4. Put reusable storage/business logic in a service.
-5. Close any queue/readline/Redis resources in `finally`.
+4. Add or reuse an authenticated gateway endpoint when server data is needed.
+5. Close gateway client/readline resources in `finally`.
 6. Document the command in README and this file.
 7. Add tests or a targeted smoke command.
 
@@ -846,7 +1057,7 @@ Use proportionate manual smoke tests when changing these areas.
 3. Decide authentication rules explicitly.
 4. Avoid weakening key requirements for non-loopback hosts.
 5. Add URL/model-resolution tests.
-6. Verify `doctor`.
+6. Verify provider configuration in the worker process.
 7. Verify a real inference and tool call where practical.
 
 ### Changing Agent Limits
@@ -865,6 +1076,15 @@ Use proportionate manual smoke tests when changing these areas.
   wait/requeue policy.
 - Lease duration is fixed at 300 seconds in the worker call path.
 - A CLI job timeout does not cancel server-side work.
+- Gateway SSE polls BullMQ once per configured interval and does not cancel a
+  job when a client disconnects.
+- Normalized model stream events remain in BullMQ job progress while the
+  retained job exists so reconnecting clients can replay them.
+- The gateway currently has no built-in rate limiting or browser CORS policy;
+  enforce these at the deployment edge when needed.
+- Scoped SSE URLs remain valid while the referenced retained BullMQ job exists.
+- Both CLIs depend on the gateway for all runtime commands and cannot access
+  Redis or BullMQ directly.
 - `MAX_RETRIES` is a BullMQ attempts count; with `1`, there is no retry.
 - The first local `/v1/models` item is selected without filtering out embedding
   models.
@@ -877,13 +1097,14 @@ Use proportionate manual smoke tests when changing these areas.
 - The OpenAI client is cached after first creation.
 - Tool results are stored in session events and sent back to the model; do not
   put secrets in skills/config unless this is intended.
-- `doctor` validates connectivity/configuration but not worker availability or
-  model inference.
+- `doctor` validates gateway TLS, queue readiness, and CLI token presence, but
+  not worker availability or model inference.
 - `local.json` is not a runtime configuration source.
 - No CI workflow, formatter, linter, or type checker is currently configured.
-- Development `docker-compose.yml` starts only Redis while CLI/worker run on
-  the host; production `compose.prod.yml` runs Redis and worker in containers
-  and provides an on-demand CLI container.
+- Development `docker-compose.yml` starts only Redis while CLI, gateway, and
+  worker run on the host; production `compose.prod.yml` runs Redis, gateway,
+  and worker in containers and provides an on-demand gateway-access-only CLI
+  container.
 - Queue payloads are not runtime-schema-validated.
 
 ## Documentation Synchronization
