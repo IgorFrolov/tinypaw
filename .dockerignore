@@ -6,6 +6,8 @@
 !.env.example
 !.env.production.example
 node_modules
+rust-cli/target
+secrets
 npm-debug.log*
 test
 README.md
