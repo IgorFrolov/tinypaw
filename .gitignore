@@ -141,3 +141,12 @@ dist
 vite.config.js.timestamp-*
 vite.config.ts.timestamp-*
 .vite/
+
+.crush
+.env
+.env.*
+!.env.example
+!.env.production.example
+node_modules/
+npm-debug.log*
+package-lock.json

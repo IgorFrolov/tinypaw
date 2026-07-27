@@ -1,0 +1,26 @@
+{
+  "providers": {
+    "lmstudio": {
+      "type": "openai-compat",
+      "base_url": "http://127.0.0.1:1234/v1",
+      "api_key": "lm-studio",
+      "models": [
+        {
+          "id": "google/gemma-4-12b",
+          "name": "Gemma 4 12B",
+          "context_window": 32768
+        }
+      ]
+    }
+  },
+  "models": {
+    "large": {
+      "model": "google/gemma-4-12b",
+      "provider": "lmstudio"
+    },
+    "small": {
+      "model": "google/gemma-4-12b",
+      "provider": "lmstudio"
+    }
+  }
+}
