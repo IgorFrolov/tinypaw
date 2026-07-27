@@ -143,6 +143,16 @@ const streamJob = async ({
     }
 
     const state = await job.getState();
+    if (state === 'completed' || state === 'failed') {
+      const terminalJob = await queue.getJob(jobId);
+      if (!terminalJob) {
+        sendEvent(response, 'error', { jobId, error: 'JOB_NOT_FOUND' });
+        response.end();
+        return;
+      }
+      job = terminalJob;
+    }
+
     if (state !== lastState) {
       sendEvent(response, 'state', { jobId, state });
       lastState = state;

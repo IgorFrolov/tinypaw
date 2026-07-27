@@ -10,45 +10,57 @@ let baseUrl;
 let enqueued;
 const storedSkills = new Map([['reviewer', 'Review carefully']]);
 
+const completeProgress = {
+  type: 'openai.responses',
+  events: [
+    {
+      sequence: 1,
+      type: 'response.created',
+      step: 1,
+      responseId: 'resp_gateway',
+      status: 'in_progress',
+    },
+    {
+      sequence: 2,
+      type: 'response.output_text.delta',
+      step: 1,
+      delta: 'gateway result',
+      itemId: 'msg_gateway',
+      outputIndex: 0,
+      contentIndex: 0,
+    },
+    {
+      sequence: 3,
+      type: 'response.completed',
+      step: 1,
+      responseId: 'resp_gateway',
+      status: 'completed',
+    },
+  ],
+};
+
+const staleProgress = () => ({
+  type: completeProgress.type,
+  events: completeProgress.events.slice(0, 1),
+});
+
 const job = {
   data: {
     turnId: 'turn-test',
     sessionId: 'session-test',
   },
-  returnvalue: 'gateway result',
+  returnvalue: null,
   failedReason: null,
-  progress: {
-    type: 'openai.responses',
-    events: [
-      {
-        sequence: 1,
-        type: 'response.created',
-        step: 1,
-        responseId: 'resp_gateway',
-        status: 'in_progress',
-      },
-      {
-        sequence: 2,
-        type: 'response.output_text.delta',
-        step: 1,
-        delta: 'gateway result',
-        itemId: 'msg_gateway',
-        outputIndex: 0,
-        contentIndex: 0,
-      },
-      {
-        sequence: 3,
-        type: 'response.completed',
-        step: 1,
-        responseId: 'resp_gateway',
-        status: 'completed',
-      },
-    ],
-  },
+  terminalReady: false,
+  progress: staleProgress(),
   stateReads: 0,
   async getState() {
     this.stateReads += 1;
-    return this.stateReads === 1 ? 'waiting' : 'completed';
+    if (this.stateReads === 1) {
+      return 'waiting';
+    }
+    this.terminalReady = true;
+    return 'completed';
   },
 };
 
@@ -57,9 +69,16 @@ const queue = {
     enqueued = data;
     job.data = data;
     job.stateReads = 0;
+    job.terminalReady = false;
+    job.returnvalue = null;
+    job.progress = staleProgress();
     return { id: '42' };
   },
   async getJob(jobId) {
+    if (job.terminalReady) {
+      job.returnvalue = 'gateway result';
+      job.progress = completeProgress;
+    }
     return jobId === '42' ? job : null;
   },
   async waitUntilReady() {},
