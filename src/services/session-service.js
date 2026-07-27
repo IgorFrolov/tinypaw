@@ -1,9 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import redis from '../redis/client.js';
-import { executeLua } from '../redis/scripts.js';
+import { executeRedisFunction } from '../redis/functions.js';
 
 const sessionTtl = () => Number(process.env.SESSION_TTL_SECONDS || 604800);
 const sessionKey = (sessionId) => `harness:session:${sessionId}`;
+const eventsKey = (sessionId) => `${sessionKey(sessionId)}:events`;
+const leaseKey = (sessionId) => `${sessionKey(sessionId)}:lease`;
 
 const scanKeys = async (pattern) => {
   const keys = [];
@@ -26,10 +28,10 @@ const scanKeys = async (pattern) => {
 
 export const sessionService = {
   async create(sessionId) {
-    const result = await executeLua(
+    const result = await executeRedisFunction(
       redis,
       'SESSION_CREATE',
-      [sessionKey(sessionId)],
+      [sessionKey(sessionId), eventsKey(sessionId)],
       [sessionId, Date.now(), sessionTtl()],
     );
 
@@ -56,10 +58,10 @@ export const sessionService = {
   },
 
   async appendEvent(sessionId, type, data) {
-    const result = await executeLua(
+    const result = await executeRedisFunction(
       redis,
       'SESSION_APPEND_EVENT',
-      [sessionKey(sessionId)],
+      [sessionKey(sessionId), eventsKey(sessionId)],
       [type, JSON.stringify(data), Date.now(), sessionTtl()],
     );
 
@@ -71,10 +73,10 @@ export const sessionService = {
 
   async acquireLease(sessionId, leaseSeconds = 300) {
     const token = randomUUID();
-    const result = await executeLua(
+    const result = await executeRedisFunction(
       redis,
       'SESSION_ACQUIRE_LEASE',
-      [sessionKey(sessionId)],
+      [leaseKey(sessionId)],
       [token, leaseSeconds],
     );
 
@@ -85,10 +87,10 @@ export const sessionService = {
   },
 
   async releaseLease(sessionId, token) {
-    return executeLua(
+    return executeRedisFunction(
       redis,
       'SESSION_RELEASE_LEASE',
-      [sessionKey(sessionId)],
+      [leaseKey(sessionId)],
       [token],
     );
   },

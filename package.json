@@ -8,7 +8,7 @@
     "start": "node src/cli.js",
     "worker": "node src/queue/agent-worker.js",
     "dev": "node --inspect src/cli.js",
-    "check": "node --check src/cli.js && node --check src/agent/loop.js && node --check src/openai-client.js && node --check src/queue/agent-worker.js",
+    "check": "node --check src/cli.js && node --check src/agent/loop.js && node --check src/openai-client.js && node --check src/queue/agent-worker.js && node --check src/redis/functions.js && node --check src/services/session-service.js && node --check src/services/sandbox-service.js",
     "test": "node --test"
   },
   "engines": {

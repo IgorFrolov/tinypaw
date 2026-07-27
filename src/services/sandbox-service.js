@@ -1,5 +1,5 @@
 import redis from '../redis/client.js';
-import { executeLua } from '../redis/scripts.js';
+import { executeRedisFunction } from '../redis/functions.js';
 
 const sessionTtl = () => Number(process.env.SESSION_TTL_SECONDS || 604800);
 
@@ -9,7 +9,7 @@ export const sandboxService = {
     { steps = 0, toolCalls = 0, bytes = 0 },
     { maxSteps, maxToolCalls, maxBytes },
   ) {
-    const result = await executeLua(
+    const result = await executeRedisFunction(
       redis,
       'SANDBOX_CONSUME',
       [`harness:sandbox:${sandboxId}`],

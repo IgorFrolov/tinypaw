@@ -25,7 +25,7 @@ changes small, explicit, and aligned with the existing service boundaries.
 
 - Node.js 20 or newer.
 - npm.
-- Redis 7 is the documented development target.
+- Redis 8 is the documented development target.
 - Docker Compose is optional but is the standard way to start Redis locally.
 - One model provider:
   - hosted OpenAI with an API key; or
@@ -58,7 +58,7 @@ introduce CommonJS `require()`.
 │   │   └── agent-worker.js
 │   ├── redis/
 │   │   ├── client.js
-│   │   └── scripts.js
+│   │   └── functions.js
 │   └── services/
 │       ├── config-service.js
 │       ├── sandbox-service.js
@@ -88,7 +88,7 @@ introduce CommonJS `require()`.
 | `src/queue/agent-queue.js` | Queue construction, turn enqueueing, polling, result extraction, and queue shutdown. |
 | `src/queue/agent-worker.js` | Job processing, session creation, lease ownership, turn lifecycle events, and graceful shutdown. |
 | `src/redis/client.js` | Lazily connected application Redis client and shutdown logic. |
-| `src/redis/scripts.js` | Atomic Lua operations for sessions, leases, events, and sandbox counters. |
+| `src/redis/functions.js` | Redis Function library and atomic operations for sessions, leases, events, and sandbox counters. |
 | `src/services/session-service.js` | Session CRUD-like operations, event reads, listing, and lease API. |
 | `src/services/sandbox-service.js` | Atomic step/tool/byte budget accounting. |
 | `src/services/config-service.js` | JSON configuration namespace reads and writes. |
@@ -223,7 +223,8 @@ harness:session:<sessionId>:lease
 ```
 
 The value is a random UUID token. Acquisition uses `SET ... EX ... NX`;
-release uses token comparison inside Lua. The default lease is 300 seconds.
+release uses token comparison inside a Redis Function. The default lease is
+300 seconds.
 
 Two concurrently processed jobs for the same session do not queue behind each
 other at the lease layer. One can fail with `SESSION_LOCKED`. With the default
@@ -512,7 +513,7 @@ production Compose interpolation and container-specific provider examples.
 
 ### `redis`
 
-- `redis:7-alpine`;
+- `redis:8-alpine`;
 - no published host port;
 - password required through `REDIS_PASSWORD`;
 - AOF enabled with `appendfsync everysec`;
@@ -570,14 +571,15 @@ Both attach empty `error` listeners so ioredis connection events do not become
 unhandled process errors. Operation promises still reject and must be awaited.
 
 Do not treat Redis methods as synchronous. Every `get`, `set`, `hgetall`,
-`scan`, `eval`, pipeline execution, and queue operation must be awaited or
+`scan`, `call`, pipeline execution, and queue operation must be awaited or
 returned.
 
-## Lua Script Rules
+## Redis Function Rules
 
-Atomic state transitions live in `src/redis/scripts.js`.
+Atomic state transitions live in the `tinypaw` Lua function library defined in
+`src/redis/functions.js`.
 
-Current scripts:
+Current functions:
 
 - `SESSION_CREATE`;
 - `SESSION_APPEND_EVENT`;
@@ -585,14 +587,17 @@ Current scripts:
 - `SESSION_RELEASE_LEASE`;
 - `SANDBOX_CONSUME`.
 
-`executeLua()` uses `EVAL` on every call; scripts are not cached with
-`EVALSHA`.
+`executeRedisFunction()` loads the complete library with
+`FUNCTION LOAD REPLACE` once per application client and invokes named
+functions with `FCALL`. If Redis reports that a function is missing, the
+helper reloads the library and retries the call once. Redis persists loaded
+functions with the database.
 
-When modifying scripts:
+When modifying functions:
 
-- preserve exact `KEYS` and `ARGV` ordering with the service wrapper;
+- preserve exact key and argument ordering with the service wrapper;
+- pass every accessed Redis key explicitly in the `FCALL` key list;
 - convert numeric arguments using `tonumber`;
-- keep multi-key naming derived from the declared session key;
 - preserve atomic rollback of rejected sandbox increments;
 - refresh TTLs consistently;
 - map script sentinel strings to stable JavaScript errors;
@@ -723,7 +728,10 @@ distinction when changing behavior.
 - `src/cli.js`;
 - `src/agent/loop.js`;
 - `src/openai-client.js`;
-- `src/queue/agent-worker.js`.
+- `src/queue/agent-worker.js`;
+- `src/redis/functions.js`;
+- `src/services/session-service.js`;
+- `src/services/sandbox-service.js`.
 
 This script does not cover every JavaScript file. If changing other modules,
 also run `node --check <changed-file>` or expand the check script.
@@ -739,10 +747,18 @@ also run `node --check <changed-file>` or expand the check script.
 
 It does not make external API requests.
 
+`test/redis-functions.test.js` verifies:
+
+- one-time library loading per application client;
+- `FCALL` key and argument ordering;
+- one-time recovery when Redis reports a missing function;
+- rejection of unknown function names before a Redis command is sent.
+
 ### Redis Integration Tests
 
 `test/redis-services.test.js` requires Redis and verifies:
 
+- installation of the `tinypaw` Redis Function library;
 - session creation and events;
 - lease acquisition, conflict, and release;
 - sandbox counter rollback after a rejected increment;
@@ -775,7 +791,7 @@ Use proportionate manual smoke tests when changing these areas.
 | CLI parsing/output | `npm run check`, `npm start -- help`, targeted command. |
 | Provider URL/model logic | `npm run check`, `node --test test/openai-client.test.js`, `npm start -- doctor`. |
 | Agent loop/tools | `npm run check`, `npm test`, mock or local Responses API tool-call smoke test. |
-| Redis services/Lua | `npm test` against real Redis. |
+| Redis services/functions | `npm test` against real Redis. |
 | Queue/worker | `npm run check`, start worker, submit a real or controlled job. |
 | Environment variables | Update `.env.example`, README, and this file; run `doctor`. |
 | Docker Redis | `docker compose config`, `docker compose up -d redis`, `doctor`. |
@@ -788,7 +804,8 @@ Use proportionate manual smoke tests when changing these areas.
   code.
 - Keep key prefixes under `harness:` to avoid collisions.
 - Use `SCAN` rather than `KEYS` in production-facing list methods.
-- Use Lua for multi-command state transitions that must remain atomic.
+- Use Redis Functions for multi-command state transitions that must remain
+  atomic.
 - Await every Redis, BullMQ, and provider operation.
 - Keep provider-specific behavior in `openai-client.js`.
 - Keep queue lifecycle behavior in `src/queue`.
@@ -817,7 +834,7 @@ Use proportionate manual smoke tests when changing these areas.
 1. Define the `harness:` key pattern.
 2. Decide data type and TTL semantics.
 3. Add a focused service.
-4. Use Lua if several writes must be atomic.
+4. Add or reuse a Redis Function if several writes must be atomic.
 5. Avoid unbounded `KEYS`.
 6. Add cleanup-safe integration tests.
 7. Document the schema and retention.
@@ -836,7 +853,7 @@ Use proportionate manual smoke tests when changing these areas.
 
 1. Update environment defaults.
 2. Update Redis `default` config expectations.
-3. Keep Lua rollback atomic.
+3. Keep the Redis Function rollback atomic.
 4. Test exact-limit success and over-limit rejection.
 5. Update `.env.example`, README, and this file.
 
@@ -854,7 +871,8 @@ Use proportionate manual smoke tests when changing these areas.
 - Redis `default` config is not schema-validated and overrides env-backed
   agent defaults.
 - Config and skill keys do not expire.
-- Lua scripts use `EVAL` each time rather than cached scripts.
+- Each application process loads or replaces the `tinypaw` Redis Function
+  library on its first atomic operation.
 - Responses requests use `store: true`.
 - The OpenAI client is cached after first creation.
 - Tool results are stored in session events and sent back to the model; do not
