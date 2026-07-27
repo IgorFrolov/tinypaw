@@ -1,0 +1,23 @@
+{
+  "name": "tinypaw",
+  "version": "1.0.0",
+  "description": "Tiny queue-backed AI agent harness",
+  "main": "src/cli.js",
+  "type": "module",
+  "scripts": {
+    "start": "node src/cli.js",
+    "worker": "node src/queue/agent-worker.js",
+    "dev": "node --inspect src/cli.js",
+    "check": "node --check src/cli.js && node --check src/agent/loop.js && node --check src/openai-client.js && node --check src/queue/agent-worker.js",
+    "test": "node --test"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "bullmq": "^5",
+    "dotenv": "^16",
+    "ioredis": "^5",
+    "openai": "^6"
+  }
+}

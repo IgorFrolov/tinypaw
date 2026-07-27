@@ -1,0 +1,115 @@
+name: tinypaw
+
+x-node-environment: &node-environment
+  NODE_ENV: production
+  REDIS_HOST: redis
+  REDIS_PORT: "6379"
+  REDIS_PASSWORD: "${REDIS_PASSWORD:?REDIS_PASSWORD must be set}"
+  REDIS_CONNECT_TIMEOUT_MS: "${REDIS_CONNECT_TIMEOUT_MS:-3000}"
+  QUEUE_NAME: "${QUEUE_NAME:-agent}"
+  MAX_RETRIES: "${MAX_RETRIES:-1}"
+  WORKER_CONCURRENCY: "${WORKER_CONCURRENCY:-1}"
+  JOB_TIMEOUT_MS: "${JOB_TIMEOUT_MS:-120000}"
+  MAX_AGENT_STEPS: "${MAX_AGENT_STEPS:-6}"
+  MAX_TOOL_CALLS: "${MAX_TOOL_CALLS:-8}"
+  MAX_AGENT_BYTES: "${MAX_AGENT_BYTES:-32768}"
+  SESSION_TTL_SECONDS: "${SESSION_TTL_SECONDS:-604800}"
+  OPENAI_API_KEY: "${OPENAI_API_KEY:-}"
+  OPENAI_BASE_URL: "${OPENAI_BASE_URL:-}"
+  OPENAI_MODEL: "${OPENAI_MODEL:-}"
+  OPENAI_TIMEOUT_MS: "${OPENAI_TIMEOUT_MS:-}"
+
+x-node-service: &node-service
+  image: ${APP_IMAGE:-tinypaw:latest}
+  build:
+    context: .
+    dockerfile: Dockerfile
+    target: runtime
+  init: true
+  read_only: true
+  tmpfs:
+    - /tmp:size=16m,mode=1777
+  security_opt:
+    - no-new-privileges:true
+  cap_drop:
+    - ALL
+  environment: *node-environment
+  extra_hosts:
+    - host.docker.internal:host-gateway
+  networks:
+    - backend
+    - egress
+  depends_on:
+    redis:
+      condition: service_healthy
+  logging:
+    driver: json-file
+    options:
+      max-size: 10m
+      max-file: "3"
+
+services:
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    stop_grace_period: 30s
+    environment:
+      REDIS_PASSWORD: "${REDIS_PASSWORD:?REDIS_PASSWORD must be set}"
+    command:
+      - /bin/sh
+      - -c
+      - >-
+        exec redis-server
+        --appendonly yes
+        --appendfsync everysec
+        --requirepass "$$REDIS_PASSWORD"
+    volumes:
+      - redis-data:/data
+    networks:
+      - backend
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - REDISCLI_AUTH="$$REDIS_PASSWORD" redis-cli ping | grep -q PONG
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+
+  worker:
+    <<: *node-service
+    restart: unless-stopped
+    stop_grace_period: 2m
+    entrypoint:
+      - node
+      - src/queue/agent-worker.js
+    command: []
+
+  cli:
+    <<: *node-service
+    profiles:
+      - tools
+    restart: "no"
+    stdin_open: true
+    tty: true
+    entrypoint:
+      - node
+      - src/cli.js
+    command:
+      - help
+
+volumes:
+  redis-data:
+    name: ${REDIS_VOLUME_NAME:-tinypaw-redis-data}
+
+networks:
+  backend:
+    internal: true
+  egress:

@@ -1,0 +1,15 @@
+.git
+.gitignore
+.crush
+.env
+.env.*
+!.env.example
+!.env.production.example
+node_modules
+npm-debug.log*
+test
+README.md
+AGENTS.md
+local.json
+docker-compose.yml
+compose.prod.yml
