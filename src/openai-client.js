@@ -1,5 +1,9 @@
 import 'dotenv/config';
 import OpenAI from 'openai';
+import {
+  OpenAIWebSocketSession,
+  resolveOpenAIWebSocketURL,
+} from './openai-websocket.js';
 
 let client;
 
@@ -102,11 +106,17 @@ export const getOpenAIConfig = () => {
   const baseURL = normalizeOpenAIBaseURL(process.env.OPENAI_BASE_URL);
   const isLocal = isLocalOpenAIBaseURL(baseURL);
   const apiKey = process.env.OPENAI_API_KEY || (isLocal ? 'local-api' : undefined);
+  const transport = (process.env.OPENAI_TRANSPORT || 'sse').toLowerCase();
+  if (transport !== 'sse' && transport !== 'websocket') {
+    throw new Error('OPENAI_TRANSPORT_INVALID');
+  }
 
   return {
     apiKey,
     baseURL,
     isLocal,
+    transport,
+    websocketURL: process.env.OPENAI_WEBSOCKET_URL || undefined,
     timeout: Number(
       process.env.OPENAI_TIMEOUT_MS || (isLocal ? 30000 : 120000),
     ),
@@ -161,7 +171,7 @@ export const resolveModel = async (configuredModel) => {
   return models[0];
 };
 
-export const createResponse = async ({
+const createSseResponse = async ({
   input,
   model,
   tools,
@@ -194,5 +204,73 @@ export const createResponse = async ({
       throw error.cause;
     }
     throw new Error(`OPENAI_REQUEST_FAILED: ${error.message}`, { cause: error });
+  }
+};
+
+const createWebSocketResponse = async (session, {
+  input,
+  model,
+  tools,
+  instructions,
+  previousResponseId,
+  onEvent,
+}) => {
+  let stream;
+  try {
+    stream = await session.createEventStream({
+      model,
+      instructions,
+      input,
+      tools,
+      previous_response_id: previousResponseId,
+      store: true,
+    });
+  } catch (error) {
+    throw new Error(`OPENAI_REQUEST_FAILED: ${error.message}`, { cause: error });
+  }
+
+  try {
+    return await consumeResponseStream(stream, onEvent);
+  } catch (error) {
+    if (error instanceof ResponseEventHandlerError) {
+      throw error.cause;
+    }
+    throw new Error(`OPENAI_REQUEST_FAILED: ${error.message}`, { cause: error });
+  }
+};
+
+export const createResponsesSession = () => {
+  const config = getOpenAIConfig();
+  if (!config.apiKey) {
+    throw new Error('OPENAI_API_KEY_MISSING');
+  }
+
+  if (config.transport === 'websocket') {
+    const websocket = new OpenAIWebSocketSession({
+      apiKey: config.apiKey,
+      url: resolveOpenAIWebSocketURL(config),
+      timeout: config.timeout,
+    });
+    return {
+      transport: 'websocket',
+      createResponse: (options) =>
+        createWebSocketResponse(websocket, options),
+      close: () => websocket.close(),
+    };
+  }
+
+  return {
+    transport: 'sse',
+    createResponse: createSseResponse,
+    close: async () => {},
+  };
+};
+
+export const createResponse = async (options) => {
+  const session = createResponsesSession();
+  try {
+    return await session.createResponse(options);
+  } finally {
+    await session.close();
   }
 };

@@ -1,5 +1,8 @@
 import { Buffer } from 'node:buffer';
-import { createResponse, resolveModel } from '../openai-client.js';
+import {
+  createResponsesSession,
+  resolveModel,
+} from '../openai-client.js';
 import { sessionService } from '../services/session-service.js';
 import { skillService } from '../services/skill-service.js';
 import { configService } from '../services/config-service.js';
@@ -98,82 +101,87 @@ export const runAgentLoop = async ({
 
   let previousResponseId;
   let responseInput = input;
+  const responsesSession = createResponsesSession();
 
-  for (let step = 1; step <= limits.maxSteps; step += 1) {
-    await sandboxService.consume(
-      turnId,
-      {
-        steps: 1,
-        bytes: Buffer.byteLength(JSON.stringify(responseInput)),
-      },
-      limits,
-    );
+  try {
+    for (let step = 1; step <= limits.maxSteps; step += 1) {
+      await sandboxService.consume(
+        turnId,
+        {
+          steps: 1,
+          bytes: Buffer.byteLength(JSON.stringify(responseInput)),
+        },
+        limits,
+      );
 
-    const response = await createResponse({
-      model: config.model,
-      instructions: config.instructions,
-      input: responseInput,
-      tools,
-      previousResponseId,
-      onEvent: (event) => onResponseEvent({ step, event }),
-    });
+      const response = await responsesSession.createResponse({
+        model: config.model,
+        instructions: config.instructions,
+        input: responseInput,
+        tools,
+        previousResponseId,
+        onEvent: (event) => onResponseEvent({ step, event }),
+      });
 
-    const functionCalls = response.output.filter(
-      (item) => item.type === 'function_call',
-    );
+      const functionCalls = response.output.filter(
+        (item) => item.type === 'function_call',
+      );
 
-    await sessionService.appendEvent(sessionId, 'llm.response', {
-      turnId,
-      responseId: response.id,
-      step,
-      output: response.output_text,
-      toolCalls: functionCalls.length,
-    });
+      await sessionService.appendEvent(sessionId, 'llm.response', {
+        turnId,
+        responseId: response.id,
+        step,
+        output: response.output_text,
+        toolCalls: functionCalls.length,
+      });
 
-    if (functionCalls.length === 0) {
-      if (!response.output_text) {
-        throw new Error('OPENAI_EMPTY_RESPONSE');
+      if (functionCalls.length === 0) {
+        if (!response.output_text) {
+          throw new Error('OPENAI_EMPTY_RESPONSE');
+        }
+        return response.output_text;
       }
-      return response.output_text;
-    }
 
-    await sandboxService.consume(
-      turnId,
-      { toolCalls: functionCalls.length },
-      limits,
-    );
-
-    const toolOutputs = [];
-    for (const call of functionCalls) {
-      const tool = await loadTool(call);
-      await sessionService.appendEvent(sessionId, 'tool.call', {
+      await sandboxService.consume(
         turnId,
-        callId: call.call_id,
-        name: tool.name,
-        args: tool.args,
-      });
-      await sessionService.appendEvent(sessionId, 'tool.result', {
+        { toolCalls: functionCalls.length },
+        limits,
+      );
+
+      const toolOutputs = [];
+      for (const call of functionCalls) {
+        const tool = await loadTool(call);
+        await sessionService.appendEvent(sessionId, 'tool.call', {
+          turnId,
+          callId: call.call_id,
+          name: tool.name,
+          args: tool.args,
+        });
+        await sessionService.appendEvent(sessionId, 'tool.result', {
+          turnId,
+          callId: call.call_id,
+          name: tool.name,
+          result: tool.result,
+        });
+
+        toolOutputs.push({
+          type: 'function_call_output',
+          call_id: call.call_id,
+          output: tool.result,
+        });
+      }
+
+      await sandboxService.consume(
         turnId,
-        callId: call.call_id,
-        name: tool.name,
-        result: tool.result,
-      });
+        { bytes: Buffer.byteLength(JSON.stringify(toolOutputs)) },
+        limits,
+      );
 
-      toolOutputs.push({
-        type: 'function_call_output',
-        call_id: call.call_id,
-        output: tool.result,
-      });
+      previousResponseId = response.id;
+      responseInput = toolOutputs;
     }
-
-    await sandboxService.consume(
-      turnId,
-      { bytes: Buffer.byteLength(JSON.stringify(toolOutputs)) },
-      limits,
-    );
-
-    previousResponseId = response.id;
-    responseInput = toolOutputs;
+  } finally {
+    await responsesSession.close();
   }
 
   throw new Error('MAX_AGENT_STEPS_EXCEEDED');

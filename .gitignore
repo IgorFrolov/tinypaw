@@ -149,6 +149,5 @@ vite.config.ts.timestamp-*
 !.env.production.example
 node_modules/
 npm-debug.log*
-package-lock.json
 rust-cli/target/
 secrets/
