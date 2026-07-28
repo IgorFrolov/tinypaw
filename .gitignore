@@ -149,5 +149,4 @@ vite.config.ts.timestamp-*
 !.env.production.example
 node_modules/
 npm-debug.log*
-rust-cli/target/
 secrets/

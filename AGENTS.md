@@ -3,7 +3,7 @@
 ## Purpose
 
 This repository contains **tinypaw**, a small but functional queue-backed agent
-harness. It accepts prompts through an HTTPS gateway from either CLI, queues
+harness. It accepts prompts through an HTTPS gateway from its CLI, queues
 turns in BullMQ, processes them in a separate worker, calls an OpenAI-compatible
 Responses API, and stores state in Redis.
 
@@ -30,7 +30,6 @@ changes small, explicit, and aligned with the existing service boundaries.
 - npm.
 - Redis 8 is the documented development target.
 - Docker Compose is optional but is the standard way to start Redis locally.
-- Rust 1.88 or newer is required only for the optional Rust CLI.
 - The gateway requires a TLS certificate and matching private key. OpenSSL is
   optional and is used only by the documented development-certificate command.
 - One model provider:
@@ -84,14 +83,6 @@ introduce CommonJS `require()`.
 │   ├── openai-websocket.test.js
 │   ├── redis-functions.test.js
 │   └── redis-services.test.js
-├── rust-cli/
-│   ├── src/
-│   │   ├── config.rs
-│   │   ├── gateway.rs
-│   │   ├── main.rs
-│   ├── Cargo.toml
-│   ├── Cargo.lock
-│   └── README.md
 ├── .env.example
 ├── .env.production.example
 ├── .dockerignore
@@ -122,29 +113,25 @@ introduce CommonJS `require()`.
 | `src/services/sandbox-service.js` | Atomic step/tool/byte budget accounting. |
 | `src/services/config-service.js` | JSON configuration namespace reads and writes. |
 | `src/services/skill-service.js` | Skill reads, writes, and listing. |
-| `rust-cli/src/main.rs` | Rust CLI parsing, interactive input, command output, and exit codes. |
-| `rust-cli/src/config.rs` | Rust CLI gateway URL, token-file, CA, and timeout configuration. |
-| `rust-cli/src/gateway.rs` | Blocking HTTPS API client, streamed text-delta/terminal SSE parser, and remote session/skill access. |
-
 ## Process Model
 
-The Node CLI, Rust CLI, gateway, and worker are separate processes.
+The CLI, gateway, and worker are separate processes.
 
 ```text
-Node/Rust CLI <── HTTPS/SSE ──> Gateway process
-                                   ├─ session/skill services ──> Redis
-                                   └─ Queue.add("turn", jobData)
-                                                └─ Redis/BullMQ
-                                                     └─ Worker process
-                                                          ├─ ensure session
-                                                          ├─ acquire lease
-                                                          ├─ run agent loop
-                                                          ├─ append events
-                                                          └─ release lease
+CLI <── HTTPS/SSE ──> Gateway process
+                        ├─ session/skill services ──> Redis
+                        └─ Queue.add("turn", jobData)
+                                     └─ Redis/BullMQ
+                                          └─ Worker process
+                                               ├─ ensure session
+                                               ├─ acquire lease
+                                               ├─ run agent loop
+                                               ├─ append events
+                                               └─ release lease
 ```
 
-`chat` and `run` do not execute the model directly. Both CLIs require the
-HTTPS gateway and never connect to Redis, BullMQ, or the model provider.
+`chat` and `run` do not execute the model directly. The CLI requires the HTTPS
+gateway and never connects to Redis, BullMQ, or the model provider.
 
 ## End-to-End Turn Flow
 
@@ -164,7 +151,7 @@ HTTPS gateway and never connect to Redis, BullMQ, or the model provider.
 10. The worker normalizes `response.created`, `response.output_text.delta`,
     and `response.completed` into ordered BullMQ job progress.
 11. The gateway polls that progress and replays unseen events over its SSE
-    connection; both CLIs print text deltas immediately.
+    connection; the CLI prints text deltas immediately.
 12. The loop reconstructs the completed response and records `llm.response`.
 13. If the response contains no function calls, its completed output text
     becomes the job result.
@@ -500,8 +487,8 @@ Provider configuration comes from process environment variables loaded through
 
 `OPENAI_TRANSPORT` selects `sse` (default) or `websocket`. In WebSocket mode,
 the worker opens one provider socket per agent-loop invocation and reuses it
-for sequential tool continuations. The gateway and both CLIs still communicate
-over HTTPS/SSE; this setting affects only worker-to-provider traffic.
+for sequential tool continuations. The gateway and CLI still communicate over
+HTTPS/SSE; this setting affects only worker-to-provider traffic.
 
 ### Base URL Normalization
 
@@ -608,10 +595,10 @@ design change.
 | `MAX_TOOL_CALLS` | `8` | Function calls per turn. |
 | `MAX_AGENT_BYTES` | `32768` | Accounted request/tool-output bytes per turn. |
 | `SESSION_TTL_SECONDS` | `604800` | Session, event, and sandbox TTL. |
-| `GATEWAY_URL` | `https://localhost:8443` | Node/Rust CLI gateway base URL; HTTPS is required. |
+| `GATEWAY_URL` | `https://localhost:8443` | CLI gateway base URL; HTTPS is required. |
 | `GATEWAY_API_TOKEN` | none | Bearer token used by direct gateway/CLI processes. |
-| `GATEWAY_API_TOKEN_FILE` | none | Bearer-token file; used by the gateway, production Docker secrets, and both CLIs. |
-| `GATEWAY_CA_CERT_FILE` | none | Additional PEM CA certificate for both CLIs. |
+| `GATEWAY_API_TOKEN_FILE` | none | Bearer-token file; used by the gateway, production Docker secrets, and CLI. |
+| `GATEWAY_CA_CERT_FILE` | none | Additional PEM CA certificate for the CLI. |
 | `GATEWAY_CONNECT_TIMEOUT_MS` | `3000` | CLI HTTPS connection timeout. |
 | `GATEWAY_HOST` | `0.0.0.0` | HTTPS listen address. |
 | `GATEWAY_PORT` | `8443` | HTTPS listen port. |
@@ -789,11 +776,6 @@ npm start -- session show <id>
 npm start -- skill list
 npm start -- skill get <name>
 npm start -- skill put <name> ["<content>"]
-
-npm run rust:build
-rust-cli/target/debug/tinypaw-rs doctor
-rust-cli/target/debug/tinypaw-rs run "<prompt>" [--session <id>]
-rust-cli/target/debug/tinypaw-rs chat [--session <id>]
 ```
 
 ### Development and Validation
@@ -802,8 +784,6 @@ rust-cli/target/debug/tinypaw-rs chat [--session <id>]
 npm run dev
 npm run check
 npm test
-npm run rust:check
-npm run rust:test
 ```
 
 `npm run dev` starts the CLI under the Node inspector. It does not start a
@@ -988,10 +968,6 @@ unseen-progress replay.
 - one-time recovery when Redis reports a missing function;
 - rejection of unknown function names before a Redis command is sent.
 
-The Rust CLI uses `cargo test` for gateway URL validation, SSE text-delta and
-terminal-event parsing, and CLI option parsing.
-`npm run rust:check` enforces `cargo fmt --check` and warning-free Clippy.
-
 ### Redis Integration Tests
 
 `test/redis-services.test.js` requires Redis and verifies:
@@ -1113,7 +1089,7 @@ Use proportionate manual smoke tests when changing these areas.
 - The gateway currently has no built-in rate limiting or browser CORS policy;
   enforce these at the deployment edge when needed.
 - Scoped SSE URLs remain valid while the referenced retained BullMQ job exists.
-- Both CLIs depend on the gateway for all runtime commands and cannot access
+- The CLI depends on the gateway for all runtime commands and cannot access
   Redis or BullMQ directly.
 - `MAX_RETRIES` is a BullMQ attempts count; with `1`, there is no retry.
 - The first local `/v1/models` item is selected without filtering out embedding
