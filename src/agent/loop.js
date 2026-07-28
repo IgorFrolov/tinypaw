@@ -88,10 +88,14 @@ export const runAgentLoop = async ({
   turnId,
   sessionId,
   input,
+  instructions,
   onResponseEvent = async () => {},
 }) => {
   const storedConfig = (await configService.get('default')) || {};
   const config = { ...defaultConfig(), ...storedConfig };
+  if (instructions !== undefined) {
+    config.instructions = instructions;
+  }
   config.model = await resolveModel(config.model);
   const limits = {
     maxSteps: Number(config.maxSteps),

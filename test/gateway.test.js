@@ -2,6 +2,7 @@ import { after, before, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
+import OpenAI from 'openai';
 import { createGatewayHandler } from '../src/gateway.js';
 
 const apiToken = 'gateway-test-token';
@@ -153,6 +154,131 @@ test('turn submission requires a bearer token', async () => {
 
   assert.equal(response.status, 401);
   assert.deepEqual(await response.json(), { error: 'UNAUTHORIZED' });
+});
+
+test('OpenAI-compatible endpoints require bearer authentication', async () => {
+  const response = await fetch(`${baseUrl}/v1/responses`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'tinypaw', input: 'hello' }),
+  });
+
+  assert.equal(response.status, 401);
+  assert.deepEqual(await response.json(), {
+    error: {
+      message: 'Invalid authentication credentials.',
+      type: 'authentication_error',
+      param: null,
+      code: 'invalid_api_key',
+    },
+  });
+});
+
+test('OpenAI-compatible model discovery exposes the virtual model', async () => {
+  const response = await fetch(`${baseUrl}/v1/models`, {
+    headers: { authorization: `Bearer ${apiToken}` },
+  });
+
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), {
+    object: 'list',
+    data: [
+      {
+        id: 'tinypaw',
+        object: 'model',
+        created: 0,
+        owned_by: 'tinypaw',
+      },
+    ],
+  });
+});
+
+test('OpenAI SDK receives a completed Responses API object', async () => {
+  const client = new OpenAI({
+    apiKey: apiToken,
+    baseURL: `${baseUrl}/v1`,
+  });
+  const response = await client.responses.create({
+    model: 'tinypaw',
+    instructions: 'Answer from the queued agent.',
+    input: 'hello through the OpenAI SDK',
+  });
+
+  assert.equal(response.object, 'response');
+  assert.equal(response.status, 'completed');
+  assert.equal(response.model, 'tinypaw');
+  assert.equal(response.output_text, 'gateway result');
+  assert.equal(response.output[0].content[0].text, 'gateway result');
+  assert.deepEqual(enqueued, {
+    turnId: enqueued.turnId,
+    sessionId: enqueued.sessionId,
+    input: 'hello through the OpenAI SDK',
+    instructions: 'Answer from the queued agent.',
+  });
+});
+
+test('OpenAI SDK consumes typed streaming Responses API events', async () => {
+  const client = new OpenAI({
+    apiKey: apiToken,
+    baseURL: `${baseUrl}/v1`,
+  });
+  const stream = await client.responses.create({
+    model: 'tinypaw',
+    input: 'stream through the OpenAI SDK',
+    stream: true,
+  });
+  const eventTypes = [];
+  const deltas = [];
+  let completed;
+
+  for await (const event of stream) {
+    eventTypes.push(event.type);
+    if (event.type === 'response.output_text.delta') {
+      deltas.push(event.delta);
+    }
+    if (event.type === 'response.completed') {
+      completed = event.response;
+    }
+  }
+
+  assert.deepEqual(eventTypes, [
+    'response.created',
+    'response.in_progress',
+    'response.output_item.added',
+    'response.content_part.added',
+    'response.output_text.delta',
+    'response.output_text.done',
+    'response.content_part.done',
+    'response.output_item.done',
+    'response.completed',
+  ]);
+  assert.equal(deltas.join(''), 'gateway result');
+  assert.equal(completed.output[0].content[0].text, 'gateway result');
+});
+
+test('OpenAI-compatible endpoint rejects unsupported parameters', async () => {
+  const response = await fetch(`${baseUrl}/v1/responses`, {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${apiToken}`,
+      'content-type': 'application/json',
+    },
+    body: JSON.stringify({
+      model: 'tinypaw',
+      input: 'hello',
+      previous_response_id: 'resp_unsupported',
+    }),
+  });
+
+  assert.equal(response.status, 400);
+  assert.deepEqual(await response.json(), {
+    error: {
+      message: 'Unsupported parameter: previous_response_id',
+      type: 'invalid_request_error',
+      param: 'previous_response_id',
+      code: 'unsupported_parameter',
+    },
+  });
 });
 
 test('oversized turn requests are rejected before enqueueing', async () => {

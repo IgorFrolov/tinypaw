@@ -15,6 +15,8 @@ hosted OpenAI API or a local OpenAI-compatible server such as LM Studio.
 - Hosted OpenAI and local loopback endpoints.
 - Automatic local model discovery through `GET /v1/models`.
 - Authenticated HTTPS turn submission with SSE lifecycle/result streaming.
+- OpenAI-compatible `/v1/models` and `/v1/responses` endpoints for external
+  clients, including typed Responses API streaming.
 - Static checks, unit tests, and Redis integration tests.
 
 ## Architecture
@@ -58,7 +60,8 @@ docker compose up -d redis
 
 Choose either the local or hosted provider configuration below, configure the
 `GATEWAY_*` client/server values as described under
-[HTTPS + SSE gateway](#https--sse-gateway), then start the worker and gateway.
+[Native HTTPS + SSE gateway API](#native-https--sse-gateway-api), then start
+the worker and gateway.
 After both are ready, run:
 
 ```sh
@@ -190,9 +193,80 @@ Reusing a session preserves its event stream and mutual-exclusion lease, but
 does not replay earlier messages into later model calls. It is not currently
 full conversational memory.
 
-## HTTPS + SSE gateway
+## OpenAI-compatible API
 
-The production gateway accepts turns over HTTPS and streams BullMQ lifecycle
+External clients can use the gateway as an OpenAI-compatible Responses API.
+Set their base URL to `https://<gateway-host>:<port>/v1` and use the gateway
+API token as the OpenAI API key.
+
+The compatibility surface exposes:
+
+```text
+GET  /v1/models
+GET  /v1/models/<model>
+POST /v1/responses
+```
+
+`GATEWAY_OPENAI_MODEL` defines the virtual model ID exposed to clients and
+defaults to `tinypaw`. It is an agent alias, separate from the provider model
+selected by `OPENAI_MODEL` or Redis configuration.
+
+The official OpenAI Node SDK can use the gateway directly:
+
+```js
+import OpenAI from 'openai';
+
+const client = new OpenAI({
+  apiKey: process.env.GATEWAY_API_TOKEN,
+  baseURL: 'https://localhost:8443/v1',
+});
+
+const stream = await client.responses.create({
+  model: 'tinypaw',
+  input: 'Explain the current project',
+  stream: true,
+});
+
+for await (const event of stream) {
+  if (event.type === 'response.output_text.delta') {
+    process.stdout.write(event.delta);
+  }
+}
+```
+
+When using the documented self-signed development certificate, configure the
+client runtime to trust `secrets/gateway-tls-cert.pem`.
+
+Supported request fields are `model`, `input`, `instructions`, and `stream`.
+`input` may be a non-empty string or a non-empty Responses API input array.
+Other fields return an OpenAI-shaped `unsupported_parameter` error instead of
+being silently ignored.
+
+With `stream: false` or no `stream` field, the request waits for the queued turn
+and returns a completed Responses API JSON object. With `stream: true`, the
+gateway returns `text/event-stream` and emits:
+
+```text
+response.created
+response.in_progress
+response.output_item.added
+response.content_part.added
+response.output_text.delta
+response.output_text.done
+response.content_part.done
+response.output_item.done
+response.completed
+```
+
+Each compatibility request creates a new tinypaw session. Client-supplied
+tools, `previous_response_id`, background mode, structured output controls,
+and the other Responses API parameters are not currently supported. The
+worker's built-in `load_skill` and `load_config` tool loop still runs
+internally.
+
+## Native HTTPS + SSE gateway API
+
+The native gateway API accepts turns over HTTPS and streams BullMQ lifecycle
 events and the terminal result as
 [`text/event-stream`](https://html.spec.whatwg.org/dev/server-sent-events.html).
 
@@ -255,7 +329,8 @@ The production stack is defined in `compose.prod.yml` and contains:
 - `redis`: private Redis 8 with password authentication, AOF persistence, and
   a named volume;
 - `worker`: the continuously running Node.js BullMQ worker;
-- `gateway`: the HTTPS ingress and SSE job stream;
+- `gateway`: the HTTPS ingress, native SSE job stream, and OpenAI-compatible
+  Responses API;
 - `cli`: an on-demand tools-profile service for CLI commands.
 
 Create the production environment file and replace every placeholder:
@@ -422,6 +497,7 @@ npm start -- skill put reviewer
 | `GATEWAY_MAX_BODY_BYTES` | `65536` | Maximum JSON request body size. |
 | `GATEWAY_POLL_INTERVAL_MS` | `250` | BullMQ state polling interval per SSE stream. |
 | `GATEWAY_HEARTBEAT_MS` | `15000` | SSE comment heartbeat interval. |
+| `GATEWAY_OPENAI_MODEL` | `tinypaw` | Virtual model ID exposed by the gateway's OpenAI-compatible API. |
 
 Production Compose additionally uses `GATEWAY_BIND_ADDRESS` (default
 `0.0.0.0`), `GATEWAY_HTTPS_PORT` (default `8443`) for host-side publishing,

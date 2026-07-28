@@ -3,9 +3,9 @@
 ## Purpose
 
 This repository contains **tinypaw**, a small but functional queue-backed agent
-harness. It accepts prompts through an HTTPS gateway from its CLI, queues
-turns in BullMQ, processes them in a separate worker, calls an OpenAI-compatible
-Responses API, and stores state in Redis.
+harness. It accepts prompts through an HTTPS gateway from its CLI or external
+OpenAI-compatible clients, queues turns in BullMQ, processes them in a separate
+worker, calls an OpenAI-compatible Responses API, and stores state in Redis.
 
 The current implementation supports:
 
@@ -19,6 +19,8 @@ The current implementation supports:
 - typed Responses API streaming with incremental text output;
 - SSE and persistent WebSocket provider transports;
 - an authenticated HTTPS gateway with SSE model/job lifecycle streams;
+- an OpenAI-compatible gateway surface with model discovery, non-streaming
+  Responses JSON, and typed Responses SSE;
 - built-in syntax, unit, and Redis integration checks.
 
 This is still a minimal harness, not a general-purpose agent framework. Keep
@@ -99,7 +101,7 @@ introduce CommonJS `require()`.
 | --- | --- |
 | `src/cli.js` | Thin CLI parsing, interactive input, remote command output, and exit codes. |
 | `src/gateway-client.js` | Node HTTPS client configuration, Bearer authentication, streamed text-delta/result parsing, JSON APIs, and TLS trust. |
-| `src/gateway.js` | HTTPS termination, authenticated turn/session/skill APIs, scoped SSE authorization, BullMQ model-event polling, and gateway shutdown. |
+| `src/gateway.js` | HTTPS termination, authenticated native and OpenAI-compatible APIs, scoped SSE authorization, BullMQ model-event polling, response adaptation, and gateway shutdown. |
 | `src/openai-client.js` | Provider URL normalization, transport selection, client/model discovery, typed Responses stream consumption, and completed-response reconstruction. |
 | `src/openai-websocket.js` | Persistent Responses WebSocket connection, `response.create` framing, sequential event streams, timeouts, and socket shutdown. |
 | `src/agent/loop.js` | Per-turn limits, model/tool loop, built-in tool dispatch, and agent event recording. |
@@ -118,16 +120,16 @@ introduce CommonJS `require()`.
 The CLI, gateway, and worker are separate processes.
 
 ```text
-CLI <── HTTPS/SSE ──> Gateway process
-                        ├─ session/skill services ──> Redis
-                        └─ Queue.add("turn", jobData)
-                                     └─ Redis/BullMQ
-                                          └─ Worker process
-                                               ├─ ensure session
-                                               ├─ acquire lease
-                                               ├─ run agent loop
-                                               ├─ append events
-                                               └─ release lease
+CLI/OpenAI client <── HTTPS/SSE ──> Gateway process
+                                      ├─ session/skill services ──> Redis
+                                      └─ Queue.add("turn", jobData)
+                                                   └─ Redis/BullMQ
+                                                        └─ Worker process
+                                                             ├─ ensure session
+                                                             ├─ acquire lease
+                                                             ├─ run agent loop
+                                                             ├─ append events
+                                                             └─ release lease
 ```
 
 `chat` and `run` do not execute the model directly. The CLI requires the HTTPS
@@ -171,9 +173,14 @@ Jobs are added with the name `turn` and this data shape:
 {
   turnId: "uuid",
   sessionId: "sess_uuid-or-user-value",
-  input: "user prompt"
+  input: "user prompt or Responses API input array",
+  instructions: "optional string or null"
 }
 ```
+
+Native `/v1/turns` jobs use a string `input` and omit `instructions`.
+OpenAI-compatible `/v1/responses` jobs may use a string or non-empty input
+array and carry the request's optional `instructions` override.
 
 Queue behavior:
 
@@ -195,6 +202,9 @@ Queue behavior:
 
 ```text
 GET  /health
+GET  /v1/models
+GET  /v1/models/<model>
+POST /v1/responses
 POST /v1/turns
 GET  /v1/turns/<jobId>/events
 GET  /v1/sessions
@@ -203,6 +213,41 @@ GET  /v1/skills
 GET  /v1/skills/<name>
 PUT  /v1/skills/<name>
 ```
+
+The OpenAI-compatible endpoints require the main Bearer token.
+`GET /v1/models` exposes one virtual model ID, controlled by
+`GATEWAY_OPENAI_MODEL` and defaulting to `tinypaw`. This alias identifies the
+tinypaw agent; it is separate from the provider model chosen by `OPENAI_MODEL`
+or Redis configuration.
+
+`POST /v1/responses` accepts only `model`, `input`, `instructions`, and
+`stream`. The model must equal the configured virtual ID. `input` must be a
+non-empty string or non-empty Responses input array; `instructions` may be a
+string or `null`; `stream` may be a boolean. Unsupported parameters return an
+OpenAI-shaped `unsupported_parameter` error.
+
+Non-streaming requests wait for the BullMQ job and return a completed
+Responses API object. Streaming requests return `text/event-stream` and
+synthesize one agent-level sequence:
+
+```text
+response.created
+response.in_progress
+response.output_item.added
+response.content_part.added
+response.output_text.delta
+response.output_text.done
+response.content_part.done
+response.output_item.done
+response.completed
+```
+
+Every event includes `type` and a monotonically increasing `sequence_number`.
+Each compatibility request creates a new session. Internal multi-step model
+and tool activity remains one external response; only text deltas are replayed
+from BullMQ progress. Client tools, `previous_response_id`, background mode,
+structured output controls, and other Responses parameters are currently
+rejected rather than ignored.
 
 `POST /v1/turns` requires `Authorization: Bearer <GATEWAY_API_TOKEN>` and a
 JSON body:
@@ -347,6 +392,8 @@ Default agent configuration:
 
 If `harness:config:default` exists, its parsed JSON is spread over these
 defaults. Redis values therefore override environment-backed defaults.
+An `instructions` value supplied through the compatibility endpoint overrides
+the resulting configured instructions for that turn only.
 
 Supported override fields are currently:
 
@@ -607,6 +654,7 @@ design change.
 | `GATEWAY_MAX_BODY_BYTES` | `65536` | Maximum JSON body size. |
 | `GATEWAY_POLL_INTERVAL_MS` | `250` | SSE BullMQ polling interval. |
 | `GATEWAY_HEARTBEAT_MS` | `15000` | SSE heartbeat interval. |
+| `GATEWAY_OPENAI_MODEL` | `tinypaw` | Virtual model ID exposed to OpenAI-compatible gateway clients. |
 | `GATEWAY_BIND_ADDRESS` | `0.0.0.0` | Production Compose host bind address. |
 | `GATEWAY_HTTPS_PORT` | `8443` | Production Compose published HTTPS port. |
 | `GATEWAY_INTERNAL_URL` | `https://gateway:8443` | Gateway URL used by the production CLI container; hostname must match TLS. |
@@ -832,6 +880,7 @@ NOT_FOUND
 INTERNAL_ERROR
 GATEWAY_API_TOKEN_REQUIRED
 GATEWAY_TLS_FILES_REQUIRED
+GATEWAY_OPENAI_MODEL_INVALID
 GATEWAY_URL_INVALID
 GATEWAY_HTTPS_REQUIRED
 GATEWAY_CA_CERT_INVALID
@@ -853,6 +902,23 @@ GATEWAY_SESSION_GET_FAILED
 GATEWAY_SKILL_LIST_FAILED
 GATEWAY_SKILL_GET_FAILED
 GATEWAY_SKILL_PUT_FAILED
+```
+
+OpenAI-compatible endpoints use OpenAI-shaped error objects. Stable error
+codes currently include:
+
+```text
+invalid_api_key
+missing_required_parameter
+invalid_value
+invalid_type
+invalid_json
+request_too_large
+unsupported_parameter
+model_not_found
+response_not_found
+response_failed
+internal_error
 ```
 
 ### Session and Limits
@@ -944,6 +1010,9 @@ socket for `previous_response_id` tool continuation.
 
 - unauthenticated readiness;
 - required Bearer authentication for submission;
+- model discovery and OpenAI-shaped authentication/validation errors;
+- non-streaming Responses API consumption through the official OpenAI SDK;
+- typed streaming Responses API consumption through the official OpenAI SDK;
 - request body size enforcement;
 - turn enqueueing and scoped SSE URL generation;
 - `state`, normalized Responses, and turn-level terminal event framing;
@@ -1084,6 +1153,11 @@ Use proportionate manual smoke tests when changing these areas.
 - A CLI job timeout does not cancel server-side work.
 - Gateway SSE polls BullMQ once per configured interval and does not cancel a
   job when a client disconnects.
+- OpenAI-compatible requests each create a new session and do not support
+  `previous_response_id`, client-defined tools, background mode, or the full
+  Responses request schema.
+- OpenAI-compatible streaming represents the whole agent turn as one response;
+  internal function-call steps are not exposed as client tool calls.
 - Normalized model stream events remain in BullMQ job progress while the
   retained job exists so reconnecting clients can replay them.
 - The gateway currently has no built-in rate limiting or browser CORS policy;
