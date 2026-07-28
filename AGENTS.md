@@ -3,9 +3,9 @@
 ## Purpose
 
 This repository contains **tinypaw**, a small but functional queue-backed agent
-harness. It accepts prompts through an HTTPS gateway from either CLI, queues
-turns in BullMQ, processes them in a separate worker, calls an OpenAI-compatible
-Responses API, and stores state in Redis.
+harness. It accepts prompts through an HTTPS gateway from its CLI or external
+OpenAI-compatible clients, queues turns in BullMQ, processes them in a separate
+worker, calls an OpenAI-compatible Responses API, and stores state in Redis.
 
 The current implementation supports:
 
@@ -19,6 +19,8 @@ The current implementation supports:
 - typed Responses API streaming with incremental text output;
 - SSE and persistent WebSocket provider transports;
 - an authenticated HTTPS gateway with SSE model/job lifecycle streams;
+- an OpenAI-compatible gateway surface with model discovery, non-streaming
+  Responses JSON, and typed Responses SSE;
 - built-in syntax, unit, and Redis integration checks.
 
 This is still a minimal harness, not a general-purpose agent framework. Keep
@@ -30,7 +32,6 @@ changes small, explicit, and aligned with the existing service boundaries.
 - npm.
 - Redis 8 is the documented development target.
 - Docker Compose is optional but is the standard way to start Redis locally.
-- Rust 1.88 or newer is required only for the optional Rust CLI.
 - The gateway requires a TLS certificate and matching private key. OpenSSL is
   optional and is used only by the documented development-certificate command.
 - One model provider:
@@ -84,14 +85,6 @@ introduce CommonJS `require()`.
 │   ├── openai-websocket.test.js
 │   ├── redis-functions.test.js
 │   └── redis-services.test.js
-├── rust-cli/
-│   ├── src/
-│   │   ├── config.rs
-│   │   ├── gateway.rs
-│   │   ├── main.rs
-│   ├── Cargo.toml
-│   ├── Cargo.lock
-│   └── README.md
 ├── .env.example
 ├── .env.production.example
 ├── .dockerignore
@@ -108,7 +101,7 @@ introduce CommonJS `require()`.
 | --- | --- |
 | `src/cli.js` | Thin CLI parsing, interactive input, remote command output, and exit codes. |
 | `src/gateway-client.js` | Node HTTPS client configuration, Bearer authentication, streamed text-delta/result parsing, JSON APIs, and TLS trust. |
-| `src/gateway.js` | HTTPS termination, authenticated turn/session/skill APIs, scoped SSE authorization, BullMQ model-event polling, and gateway shutdown. |
+| `src/gateway.js` | HTTPS termination, authenticated native and OpenAI-compatible APIs, scoped SSE authorization, BullMQ model-event polling, response adaptation, and gateway shutdown. |
 | `src/openai-client.js` | Provider URL normalization, transport selection, client/model discovery, typed Responses stream consumption, and completed-response reconstruction. |
 | `src/openai-websocket.js` | Persistent Responses WebSocket connection, `response.create` framing, sequential event streams, timeouts, and socket shutdown. |
 | `src/agent/loop.js` | Per-turn limits, model/tool loop, built-in tool dispatch, and agent event recording. |
@@ -122,29 +115,25 @@ introduce CommonJS `require()`.
 | `src/services/sandbox-service.js` | Atomic step/tool/byte budget accounting. |
 | `src/services/config-service.js` | JSON configuration namespace reads and writes. |
 | `src/services/skill-service.js` | Skill reads, writes, and listing. |
-| `rust-cli/src/main.rs` | Rust CLI parsing, interactive input, command output, and exit codes. |
-| `rust-cli/src/config.rs` | Rust CLI gateway URL, token-file, CA, and timeout configuration. |
-| `rust-cli/src/gateway.rs` | Blocking HTTPS API client, streamed text-delta/terminal SSE parser, and remote session/skill access. |
-
 ## Process Model
 
-The Node CLI, Rust CLI, gateway, and worker are separate processes.
+The CLI, gateway, and worker are separate processes.
 
 ```text
-Node/Rust CLI <── HTTPS/SSE ──> Gateway process
-                                   ├─ session/skill services ──> Redis
-                                   └─ Queue.add("turn", jobData)
-                                                └─ Redis/BullMQ
-                                                     └─ Worker process
-                                                          ├─ ensure session
-                                                          ├─ acquire lease
-                                                          ├─ run agent loop
-                                                          ├─ append events
-                                                          └─ release lease
+CLI/OpenAI client <── HTTPS/SSE ──> Gateway process
+                                      ├─ session/skill services ──> Redis
+                                      └─ Queue.add("turn", jobData)
+                                                   └─ Redis/BullMQ
+                                                        └─ Worker process
+                                                             ├─ ensure session
+                                                             ├─ acquire lease
+                                                             ├─ run agent loop
+                                                             ├─ append events
+                                                             └─ release lease
 ```
 
-`chat` and `run` do not execute the model directly. Both CLIs require the
-HTTPS gateway and never connect to Redis, BullMQ, or the model provider.
+`chat` and `run` do not execute the model directly. The CLI requires the HTTPS
+gateway and never connects to Redis, BullMQ, or the model provider.
 
 ## End-to-End Turn Flow
 
@@ -164,7 +153,7 @@ HTTPS gateway and never connect to Redis, BullMQ, or the model provider.
 10. The worker normalizes `response.created`, `response.output_text.delta`,
     and `response.completed` into ordered BullMQ job progress.
 11. The gateway polls that progress and replays unseen events over its SSE
-    connection; both CLIs print text deltas immediately.
+    connection; the CLI prints text deltas immediately.
 12. The loop reconstructs the completed response and records `llm.response`.
 13. If the response contains no function calls, its completed output text
     becomes the job result.
@@ -184,9 +173,14 @@ Jobs are added with the name `turn` and this data shape:
 {
   turnId: "uuid",
   sessionId: "sess_uuid-or-user-value",
-  input: "user prompt"
+  input: "user prompt or Responses API input array",
+  instructions: "optional string or null"
 }
 ```
+
+Native `/v1/turns` jobs use a string `input` and omit `instructions`.
+OpenAI-compatible `/v1/responses` jobs may use a string or non-empty input
+array and carry the request's optional `instructions` override.
 
 Queue behavior:
 
@@ -208,6 +202,9 @@ Queue behavior:
 
 ```text
 GET  /health
+GET  /v1/models
+GET  /v1/models/<model>
+POST /v1/responses
 POST /v1/turns
 GET  /v1/turns/<jobId>/events
 GET  /v1/sessions
@@ -216,6 +213,41 @@ GET  /v1/skills
 GET  /v1/skills/<name>
 PUT  /v1/skills/<name>
 ```
+
+The OpenAI-compatible endpoints require the main Bearer token.
+`GET /v1/models` exposes one virtual model ID, controlled by
+`GATEWAY_OPENAI_MODEL` and defaulting to `tinypaw`. This alias identifies the
+tinypaw agent; it is separate from the provider model chosen by `OPENAI_MODEL`
+or Redis configuration.
+
+`POST /v1/responses` accepts only `model`, `input`, `instructions`, and
+`stream`. The model must equal the configured virtual ID. `input` must be a
+non-empty string or non-empty Responses input array; `instructions` may be a
+string or `null`; `stream` may be a boolean. Unsupported parameters return an
+OpenAI-shaped `unsupported_parameter` error.
+
+Non-streaming requests wait for the BullMQ job and return a completed
+Responses API object. Streaming requests return `text/event-stream` and
+synthesize one agent-level sequence:
+
+```text
+response.created
+response.in_progress
+response.output_item.added
+response.content_part.added
+response.output_text.delta
+response.output_text.done
+response.content_part.done
+response.output_item.done
+response.completed
+```
+
+Every event includes `type` and a monotonically increasing `sequence_number`.
+Each compatibility request creates a new session. Internal multi-step model
+and tool activity remains one external response; only text deltas are replayed
+from BullMQ progress. Client tools, `previous_response_id`, background mode,
+structured output controls, and other Responses parameters are currently
+rejected rather than ignored.
 
 `POST /v1/turns` requires `Authorization: Bearer <GATEWAY_API_TOKEN>` and a
 JSON body:
@@ -360,6 +392,8 @@ Default agent configuration:
 
 If `harness:config:default` exists, its parsed JSON is spread over these
 defaults. Redis values therefore override environment-backed defaults.
+An `instructions` value supplied through the compatibility endpoint overrides
+the resulting configured instructions for that turn only.
 
 Supported override fields are currently:
 
@@ -500,8 +534,8 @@ Provider configuration comes from process environment variables loaded through
 
 `OPENAI_TRANSPORT` selects `sse` (default) or `websocket`. In WebSocket mode,
 the worker opens one provider socket per agent-loop invocation and reuses it
-for sequential tool continuations. The gateway and both CLIs still communicate
-over HTTPS/SSE; this setting affects only worker-to-provider traffic.
+for sequential tool continuations. The gateway and CLI still communicate over
+HTTPS/SSE; this setting affects only worker-to-provider traffic.
 
 ### Base URL Normalization
 
@@ -608,10 +642,10 @@ design change.
 | `MAX_TOOL_CALLS` | `8` | Function calls per turn. |
 | `MAX_AGENT_BYTES` | `32768` | Accounted request/tool-output bytes per turn. |
 | `SESSION_TTL_SECONDS` | `604800` | Session, event, and sandbox TTL. |
-| `GATEWAY_URL` | `https://localhost:8443` | Node/Rust CLI gateway base URL; HTTPS is required. |
+| `GATEWAY_URL` | `https://localhost:8443` | CLI gateway base URL; HTTPS is required. |
 | `GATEWAY_API_TOKEN` | none | Bearer token used by direct gateway/CLI processes. |
-| `GATEWAY_API_TOKEN_FILE` | none | Bearer-token file; used by the gateway, production Docker secrets, and both CLIs. |
-| `GATEWAY_CA_CERT_FILE` | none | Additional PEM CA certificate for both CLIs. |
+| `GATEWAY_API_TOKEN_FILE` | none | Bearer-token file; used by the gateway, production Docker secrets, and CLI. |
+| `GATEWAY_CA_CERT_FILE` | none | Additional PEM CA certificate for the CLI. |
 | `GATEWAY_CONNECT_TIMEOUT_MS` | `3000` | CLI HTTPS connection timeout. |
 | `GATEWAY_HOST` | `0.0.0.0` | HTTPS listen address. |
 | `GATEWAY_PORT` | `8443` | HTTPS listen port. |
@@ -620,6 +654,7 @@ design change.
 | `GATEWAY_MAX_BODY_BYTES` | `65536` | Maximum JSON body size. |
 | `GATEWAY_POLL_INTERVAL_MS` | `250` | SSE BullMQ polling interval. |
 | `GATEWAY_HEARTBEAT_MS` | `15000` | SSE heartbeat interval. |
+| `GATEWAY_OPENAI_MODEL` | `tinypaw` | Virtual model ID exposed to OpenAI-compatible gateway clients. |
 | `GATEWAY_BIND_ADDRESS` | `0.0.0.0` | Production Compose host bind address. |
 | `GATEWAY_HTTPS_PORT` | `8443` | Production Compose published HTTPS port. |
 | `GATEWAY_INTERNAL_URL` | `https://gateway:8443` | Gateway URL used by the production CLI container; hostname must match TLS. |
@@ -789,11 +824,6 @@ npm start -- session show <id>
 npm start -- skill list
 npm start -- skill get <name>
 npm start -- skill put <name> ["<content>"]
-
-npm run rust:build
-rust-cli/target/debug/tinypaw-rs doctor
-rust-cli/target/debug/tinypaw-rs run "<prompt>" [--session <id>]
-rust-cli/target/debug/tinypaw-rs chat [--session <id>]
 ```
 
 ### Development and Validation
@@ -802,8 +832,6 @@ rust-cli/target/debug/tinypaw-rs chat [--session <id>]
 npm run dev
 npm run check
 npm test
-npm run rust:check
-npm run rust:test
 ```
 
 `npm run dev` starts the CLI under the Node inspector. It does not start a
@@ -852,6 +880,7 @@ NOT_FOUND
 INTERNAL_ERROR
 GATEWAY_API_TOKEN_REQUIRED
 GATEWAY_TLS_FILES_REQUIRED
+GATEWAY_OPENAI_MODEL_INVALID
 GATEWAY_URL_INVALID
 GATEWAY_HTTPS_REQUIRED
 GATEWAY_CA_CERT_INVALID
@@ -873,6 +902,23 @@ GATEWAY_SESSION_GET_FAILED
 GATEWAY_SKILL_LIST_FAILED
 GATEWAY_SKILL_GET_FAILED
 GATEWAY_SKILL_PUT_FAILED
+```
+
+OpenAI-compatible endpoints use OpenAI-shaped error objects. Stable error
+codes currently include:
+
+```text
+invalid_api_key
+missing_required_parameter
+invalid_value
+invalid_type
+invalid_json
+request_too_large
+unsupported_parameter
+model_not_found
+response_not_found
+response_failed
+internal_error
 ```
 
 ### Session and Limits
@@ -964,6 +1010,9 @@ socket for `previous_response_id` tool continuation.
 
 - unauthenticated readiness;
 - required Bearer authentication for submission;
+- model discovery and OpenAI-shaped authentication/validation errors;
+- non-streaming Responses API consumption through the official OpenAI SDK;
+- typed streaming Responses API consumption through the official OpenAI SDK;
 - request body size enforcement;
 - turn enqueueing and scoped SSE URL generation;
 - `state`, normalized Responses, and turn-level terminal event framing;
@@ -987,10 +1036,6 @@ unseen-progress replay.
 - `FCALL` key and argument ordering;
 - one-time recovery when Redis reports a missing function;
 - rejection of unknown function names before a Redis command is sent.
-
-The Rust CLI uses `cargo test` for gateway URL validation, SSE text-delta and
-terminal-event parsing, and CLI option parsing.
-`npm run rust:check` enforces `cargo fmt --check` and warning-free Clippy.
 
 ### Redis Integration Tests
 
@@ -1108,12 +1153,17 @@ Use proportionate manual smoke tests when changing these areas.
 - A CLI job timeout does not cancel server-side work.
 - Gateway SSE polls BullMQ once per configured interval and does not cancel a
   job when a client disconnects.
+- OpenAI-compatible requests each create a new session and do not support
+  `previous_response_id`, client-defined tools, background mode, or the full
+  Responses request schema.
+- OpenAI-compatible streaming represents the whole agent turn as one response;
+  internal function-call steps are not exposed as client tool calls.
 - Normalized model stream events remain in BullMQ job progress while the
   retained job exists so reconnecting clients can replay them.
 - The gateway currently has no built-in rate limiting or browser CORS policy;
   enforce these at the deployment edge when needed.
 - Scoped SSE URLs remain valid while the referenced retained BullMQ job exists.
-- Both CLIs depend on the gateway for all runtime commands and cannot access
+- The CLI depends on the gateway for all runtime commands and cannot access
   Redis or BullMQ directly.
 - `MAX_RETRIES` is a BullMQ attempts count; with `1`, there is no retry.
 - The first local `/v1/models` item is selected without filtering out embedding

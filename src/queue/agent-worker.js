@@ -9,7 +9,7 @@ import { createJobStreamReporter } from './job-stream.js';
 export const worker = new Worker(
   queueName,
   async (job) => {
-    const { turnId, sessionId, input } = job.data;
+    const { turnId, sessionId, input, instructions } = job.data;
     await sessionService.ensure(sessionId);
     const leaseToken = await sessionService.acquireLease(sessionId);
 
@@ -22,6 +22,7 @@ export const worker = new Worker(
         turnId,
         sessionId,
         input,
+        instructions,
         onResponseEvent: createJobStreamReporter(job),
       });
       await sessionService.appendEvent(sessionId, 'turn.completed', {

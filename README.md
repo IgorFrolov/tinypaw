@@ -1,13 +1,12 @@
 # tinypaw
 
-tinypaw is a queue-backed agent harness with Node.js and Rust CLI clients,
-an HTTPS/SSE gateway, Redis, BullMQ, and the OpenAI Responses API. It can use
-either the hosted OpenAI API or a local OpenAI-compatible server such as
-LM Studio.
+tinypaw is a queue-backed agent harness with a Node.js CLI client, an HTTPS/SSE
+gateway, Redis, BullMQ, and the OpenAI Responses API. It can use either the
+hosted OpenAI API or a local OpenAI-compatible server such as LM Studio.
 
 ## Current capabilities
 
-- One-shot and interactive Node and Rust CLI sessions.
+- One-shot and interactive CLI sessions.
 - Asynchronous turn processing through BullMQ.
 - Session events, leases, skills, configuration, and usage limits in Redis.
 - Multi-step Responses API loop with custom function tools.
@@ -16,17 +15,19 @@ LM Studio.
 - Hosted OpenAI and local loopback endpoints.
 - Automatic local model discovery through `GET /v1/models`.
 - Authenticated HTTPS turn submission with SSE lifecycle/result streaming.
-- Node/Rust static checks, unit tests, and Redis integration tests.
+- OpenAI-compatible `/v1/models` and `/v1/responses` endpoints for external
+  clients, including typed Responses API streaming.
+- Static checks, unit tests, and Redis integration tests.
 
 ## Architecture
 
 ```text
-Node/Rust/API client <── HTTPS/SSE ──> gateway
-                                         ├── session/skill APIs ──> Redis 8
-                                         └── enqueue ──> BullMQ ──> worker
-                                                                       ├──> Redis 8
-                                                                       └──> Responses API
-                                                                            (SSE/WebSocket)
+CLI/API client <── HTTPS/SSE ──> gateway
+                                    ├── session/skill APIs ──> Redis 8
+                                    └── enqueue ──> BullMQ ──> worker
+                                                                  ├──> Redis 8
+                                                                  └──> Responses API
+                                                                       (SSE/WebSocket)
 ```
 
 The worker currently exposes two tools to the model:
@@ -34,15 +35,14 @@ The worker currently exposes two tools to the model:
 - `load_skill` loads a named skill from Redis.
 - `load_config` loads a JSON configuration namespace from Redis.
 
-Both CLI implementations are gateway-only clients. They do not receive Redis
-credentials, use BullMQ, or connect to the model provider. The gateway owns
-queue submission and session/skill APIs; only the worker calls the model.
+The CLI is a gateway-only client. It does not receive Redis credentials, use
+BullMQ, or connect to the model provider. The gateway owns queue submission
+and session/skill APIs; only the worker calls the model.
 
 ## Requirements
 
 - Node.js 20 or newer.
 - Docker with Compose, or an existing Redis 8 server.
-- Rust 1.88 or newer when building the optional Rust CLI.
 - A TLS certificate and private key for the gateway; OpenSSL is optional for
   generating the documented development certificate.
 - One of:
@@ -60,7 +60,8 @@ docker compose up -d redis
 
 Choose either the local or hosted provider configuration below, configure the
 `GATEWAY_*` client/server values as described under
-[HTTPS + SSE gateway](#https--sse-gateway), then start the worker and gateway.
+[Native HTTPS + SSE gateway API](#native-https--sse-gateway-api), then start
+the worker and gateway.
 After both are ready, run:
 
 ```sh
@@ -150,8 +151,8 @@ the new tool outputs plus `previous_response_id`. `stream` and `background`
 are omitted because streaming is implicit in WebSocket mode. The socket is
 closed when the turn completes or fails.
 
-This setting changes only the worker-to-provider transport. Node and Rust CLI
-clients continue to use HTTPS plus SSE with the tinypaw gateway.
+This setting changes only the worker-to-provider transport. The CLI continues
+to use HTTPS plus SSE with the tinypaw gateway.
 
 ## Running the harness
 
@@ -192,26 +193,80 @@ Reusing a session preserves its event stream and mutual-exclusion lease, but
 does not replay earlier messages into later model calls. It is not currently
 full conversational memory.
 
-## Rust CLI alternative
+## OpenAI-compatible API
 
-An alternative CLI is available in [`rust-cli`](rust-cli). It supports the
-same `run`, `chat`, `session`, `skill`, and `doctor` commands:
+External clients can use the gateway as an OpenAI-compatible Responses API.
+Set their base URL to `https://<gateway-host>:<port>/v1` and use the gateway
+API token as the OpenAI API key.
 
-```sh
-npm run rust:build
-rust-cli/target/debug/tinypaw-rs doctor
-rust-cli/target/debug/tinypaw-rs run "Explain the current project"
+The compatibility surface exposes:
+
+```text
+GET  /v1/models
+GET  /v1/models/<model>
+POST /v1/responses
 ```
 
-Like the Node CLI, the Rust CLI is a standalone HTTPS client: `run` and `chat`
-submit turns to the gateway and print model text deltas as they arrive over
-SSE, while `session` and `skill` use authenticated gateway endpoints. Neither
-CLI needs direct Redis or BullMQ access. See
-[rust-cli/README.md](rust-cli/README.md) for Rust build and TLS details.
+`GATEWAY_OPENAI_MODEL` defines the virtual model ID exposed to clients and
+defaults to `tinypaw`. It is an agent alias, separate from the provider model
+selected by `OPENAI_MODEL` or Redis configuration.
 
-## HTTPS + SSE gateway
+The official OpenAI Node SDK can use the gateway directly:
 
-The production gateway accepts turns over HTTPS and streams BullMQ lifecycle
+```js
+import OpenAI from 'openai';
+
+const client = new OpenAI({
+  apiKey: process.env.GATEWAY_API_TOKEN,
+  baseURL: 'https://localhost:8443/v1',
+});
+
+const stream = await client.responses.create({
+  model: 'tinypaw',
+  input: 'Explain the current project',
+  stream: true,
+});
+
+for await (const event of stream) {
+  if (event.type === 'response.output_text.delta') {
+    process.stdout.write(event.delta);
+  }
+}
+```
+
+When using the documented self-signed development certificate, configure the
+client runtime to trust `secrets/gateway-tls-cert.pem`.
+
+Supported request fields are `model`, `input`, `instructions`, and `stream`.
+`input` may be a non-empty string or a non-empty Responses API input array.
+Other fields return an OpenAI-shaped `unsupported_parameter` error instead of
+being silently ignored.
+
+With `stream: false` or no `stream` field, the request waits for the queued turn
+and returns a completed Responses API JSON object. With `stream: true`, the
+gateway returns `text/event-stream` and emits:
+
+```text
+response.created
+response.in_progress
+response.output_item.added
+response.content_part.added
+response.output_text.delta
+response.output_text.done
+response.content_part.done
+response.output_item.done
+response.completed
+```
+
+Each compatibility request creates a new tinypaw session. Client-supplied
+tools, `previous_response_id`, background mode, structured output controls,
+and the other Responses API parameters are not currently supported. The
+worker's built-in `load_skill` and `load_config` tool loop still runs
+internally.
+
+## Native HTTPS + SSE gateway API
+
+The native gateway API accepts turns over HTTPS and streams BullMQ lifecycle
 events and the terminal result as
 [`text/event-stream`](https://html.spec.whatwg.org/dev/server-sent-events.html).
 
@@ -246,7 +301,7 @@ response.completed
 
 `response.completed` marks one model step, including steps that request a
 function call. The separate `completed` or `failed` event terminates the whole
-queued turn. Both CLIs print each `delta` immediately and avoid printing the
+queued turn. The CLI prints each `delta` immediately and avoids printing the
 same final result twice.
 
 The job-scoped token in `eventsUrl` allows native `EventSource` to authenticate
@@ -274,7 +329,8 @@ The production stack is defined in `compose.prod.yml` and contains:
 - `redis`: private Redis 8 with password authentication, AOF persistence, and
   a named volume;
 - `worker`: the continuously running Node.js BullMQ worker;
-- `gateway`: the HTTPS ingress and SSE job stream;
+- `gateway`: the HTTPS ingress, native SSE job stream, and OpenAI-compatible
+  Responses API;
 - `cli`: an on-demand tools-profile service for CLI commands.
 
 Create the production environment file and replace every placeholder:
@@ -429,10 +485,10 @@ npm start -- skill put reviewer
 | `MAX_TOOL_CALLS` | `8` | Function calls allowed per turn. |
 | `MAX_AGENT_BYTES` | `32768` | Input and tool-result byte budget per turn. |
 | `SESSION_TTL_SECONDS` | `604800` | Redis lifetime for session and sandbox data. |
-| `GATEWAY_URL` | `https://localhost:8443` | Gateway base URL used by both CLIs; HTTPS is required. |
+| `GATEWAY_URL` | `https://localhost:8443` | Gateway base URL used by the CLI; HTTPS is required. |
 | `GATEWAY_API_TOKEN` | none | Bearer token used by direct gateway/CLI processes; the production containers use `GATEWAY_API_TOKEN_FILE`. |
-| `GATEWAY_API_TOKEN_FILE` | none | File containing the Bearer token; read by the gateway and both CLIs. |
-| `GATEWAY_CA_CERT_FILE` | none | Additional PEM CA certificate used by both CLIs. |
+| `GATEWAY_API_TOKEN_FILE` | none | File containing the Bearer token; read by the gateway and CLI. |
+| `GATEWAY_CA_CERT_FILE` | none | Additional PEM CA certificate used by the CLI. |
 | `GATEWAY_CONNECT_TIMEOUT_MS` | `3000` | CLI gateway connection timeout. |
 | `GATEWAY_HOST` | `0.0.0.0` | Gateway listen address inside its process/container. |
 | `GATEWAY_PORT` | `8443` | Gateway HTTPS listen port. |
@@ -441,6 +497,7 @@ npm start -- skill put reviewer
 | `GATEWAY_MAX_BODY_BYTES` | `65536` | Maximum JSON request body size. |
 | `GATEWAY_POLL_INTERVAL_MS` | `250` | BullMQ state polling interval per SSE stream. |
 | `GATEWAY_HEARTBEAT_MS` | `15000` | SSE comment heartbeat interval. |
+| `GATEWAY_OPENAI_MODEL` | `tinypaw` | Virtual model ID exposed by the gateway's OpenAI-compatible API. |
 
 Production Compose additionally uses `GATEWAY_BIND_ADDRESS` (default
 `0.0.0.0`), `GATEWAY_HTTPS_PORT` (default `8443`) for host-side publishing,
@@ -477,14 +534,12 @@ Run static syntax checks:
 
 ```sh
 npm run check
-npm run rust:check
 ```
 
 Run the complete test suite with Redis available:
 
 ```sh
 npm test
-npm run rust:test
 ```
 
 The Redis integration tests use unique key names and remove their data after
